@@ -44,11 +44,11 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Backend-specific defaults
 # ---------------------------------------------------------------------------
-# Default points at the bge-m3 service on gpu-node-2 (port 8082).
-# bge-m3 is 1024-dim like bge-large but supports 8192-token inputs
-# vs bge-large's 512 — materially better for long tax-document retrieval.
-_INFINITY_DEFAULT_BASE_URL = "http://192.0.2.15:8082"
-_INFINITY_DEFAULT_MODEL = "BAAI/bge-m3"
+# Default points at the model-aware infinity proxy on gpu-server (:8086), which
+# routes by model name and absorbs GPU moves. Was 192.0.2.15:8082 -- the
+# bge port -- which becomes a dead endpoint once bge is decommissioned.
+_INFINITY_DEFAULT_BASE_URL = "http://192.0.2.10:8086"
+_INFINITY_DEFAULT_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 _INFINITY_EXPECTED_DIM = 1024
 
 _OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
