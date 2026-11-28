@@ -15,6 +15,13 @@ export default async function NewInvoicePage() {
     );
   }
 
+  // Accountant floor — mirrors app.tenancy._ROLE_RANK (accountant and above).
+  // Matches the require_role(workspace, "accountant") floor the backend
+  // enforces on POST /api/workspaces/{wid}/invoices (create).
+  const canCreate = ["owner", "admin", "accountant", "cpa", "client_owner", "platform_admin"].includes(
+    ctx.activeWorkspace.role
+  );
+
   const initialEntity =
     (ctx.activeEntity && !ctx.isConsolidated ? ctx.activeEntity.id : null) ??
     ctx.entities[0]?.id ??
@@ -27,6 +34,11 @@ export default async function NewInvoicePage() {
           title="New invoice"
           subtitle="Creates an AR invoice and posts DR Accounts Receivable / CR Revenue (+ Sales Tax Payable when taxed) to the hash-chained ledger."
         />
+        {!canCreate ? (
+          <p className="text-sm text-ink-tertiary">
+            Creating invoices needs an accountant or above.
+          </p>
+        ) : (
         <InvoiceCreateForm
           workspaceId={ctx.activeWorkspace.id}
           entities={ctx.entities.map((e) => ({
@@ -35,6 +47,7 @@ export default async function NewInvoicePage() {
           }))}
           initialEntityId={initialEntity}
         />
+        )}
       </PageShell>
     </AppShell>
   );
