@@ -1063,6 +1063,45 @@ async def test_signin_never_reseats_a_removed_member(pg, monkeypatch):
     assert (await tenancy._resolve_membership(subject, other))[0] == "viewer"
 
 
+async def test_admin_readd_through_members_api_restarts_removed_membership(pg, monkeypatch):
+    # AOREM-2(b): the members API's sanctioned re-add is an owner's invitation
+    # created AFTER the removal and accepted. (There is no direct re-add route;
+    # PATCH on a revoked row is a 404, see test_update_member_rejects_inactive_targets.)
+    from urllib.parse import parse_qs, urlparse
+
+    await pg.create()
+    wid = pg.workspaces[-1]
+    owner_uid, owner_subject = await pg.person()
+    await pg.seat(wid, owner_uid, role="owner")
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="accountant")
+    actor = tenancy.WorkspaceContext(wid, "fixture", "owner", owner_subject, None, None, False)
+    await members.remove_member(wid, uid, actor)
+    assert await _membership(pg, wid, uid) == ("accountant", "revoked")
+
+    monkeypatch.setattr(members, "send_email", AsyncMock(return_value={"status": "manual"}))
+    created = await members.create_invitation(
+        wid,
+        members.InvitationCreate(
+            email="robin@example.com", role="bookkeeper", delivery_mode="manual_link"
+        ),
+        actor,
+    )
+    token = parse_qs(urlparse(created["delivery"]["accept_url"]).query)["token"][0]
+    caller = auth.AuthContext(
+        subject, None, (), {"email": "robin@example.com", "email_verified": True}
+    )
+    monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=caller))
+    monkeypatch.setattr(members, "_token_email_verified", lambda claims: True)
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fictional")]})
+    reply = await members.accept_invitation(request=request, token=token)
+    assert reply["status"] == "accepted"
+    # The way back starts over with exactly the invitation's role, not the old one.
+    assert await _membership(pg, wid, uid) == ("bookkeeper", "active")
+
+
 async def test_removal_cancels_pending_invitations_case_insensitively(pg, monkeypatch):
     # AOREM-3: removal ends what could undo it. Pending invitations for this
     # workspace are cancelled with the email compared lower-case on BOTH sides,
