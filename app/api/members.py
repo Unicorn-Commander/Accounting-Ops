@@ -1012,12 +1012,23 @@ async def accept_invitation(
                 # Removal leaves a revoked row instead of deleting it, and the
                 # row carries the moment it was revoked (revoked_at, database
                 # clock). THE FENCE (AOREM-R2-2): only an invitation created
-                # AFTER that moment — issued by the owner knowing the removal —
-                # may restart the membership, in one conditional UPDATE, never
-                # a read-then-write. A revoked row with no revoked_at is CLOSED
-                # (an old image wrote nulls; the migration backfill re-run is
-                # the repair). Nothing here consults user_account.email: the
-                # fence is the time, not the address.
+                # AFTER that moment, issued by an owner or admin who knew of
+                # the removal, may restart the membership, in one conditional
+                # UPDATE, never a read-then-write. A revoked row with no
+                # revoked_at is CLOSED (an old image wrote nulls; the rerun
+                # of the migration's UPDATE is the repair). Nothing here
+                # consults user_account.email: the fence is the time, not the
+                # address.
+                #
+                # The inviter must still be an active admin or above. That
+                # is what stops a person from restarting his own membership
+                # with an invitation he wrote to himself while his removal was
+                # committing: the request passed its role check before the
+                # removal and inserts after it, so the invitation is newer than
+                # revoked_at, but by accept time its creator is the revoked
+                # row itself. (A plain read: removal of the inviter commits
+                # before or after this statement, and either way an accepted
+                # invitation was valid when it was accepted.)
                 existing_rank = -1
                 restarted = await session.execute(
                     text(
@@ -1034,6 +1045,16 @@ async def accept_invitation(
                            AND m.status = 'revoked'
                            AND m.revoked_at IS NOT NULL
                            AND i.created_at > m.revoked_at
+                           AND EXISTS (
+                                SELECT 1
+                                FROM public.workspace_membership c
+                                JOIN public.user_account cu ON cu.id = c.user_id
+                                WHERE c.workspace_id = m.workspace_id
+                                  AND cu.uc_uid = i.created_by_uc_uid
+                                  AND c.status = 'active'
+                                  AND c.role IN ('admin', 'owner', 'client_owner',
+                                                 'platform_admin')
+                           )
                         """
                     ),
                     {

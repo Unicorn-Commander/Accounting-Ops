@@ -1365,6 +1365,60 @@ async def test_revoked_row_without_a_moment_is_closed_to_acceptance(pg, monkeypa
     assert await _pending(pg, wid) == 0, "the refused invitation is committed as cancelled"
 
 
+async def test_a_removed_admin_cannot_restart_himself_with_an_invitation_written_in_flight(
+    pg, monkeypatch
+):
+    # AOREM-T8-2: create_invitation checks the caller's role before its transaction opens
+    # and writes without looking again, so a request that passed that check before the
+    # removal lands its invitation AFTER it: newer than revoked_at, and written by the
+    # removed person for himself. Accept refuses it: its creator is the revoked row.
+    from urllib.parse import parse_qs, urlparse
+
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, _, owner_context = await _owner_seated(pg, wid)
+    rid, r_subject = await pg.person()
+    await pg.seat(wid, rid, role="owner")
+    in_flight = tenancy.WorkspaceContext(wid, "fixture", "owner", r_subject, None, None, False)
+    assert (await pg.remove(wid, r_subject)).status_code == 204
+    monkeypatch.setattr(members, "send_email", AsyncMock(return_value={"status": "manual"}))
+
+    def invitation_for_himself(context):
+        return members.create_invitation(
+            wid,
+            members.InvitationCreate(
+                email="r@example.com", role="viewer", delivery_mode="manual_link"
+            ),
+            context,
+        )
+
+    created = await invitation_for_himself(in_flight)
+    newer = (
+        await pg.sql(
+            "SELECT i.created_at > m.revoked_at FROM public.workspace_invitation i, "
+            "public.workspace_membership m WHERE i.id = :i AND m.workspace_id = :w "
+            "AND m.user_id = :u",
+            i=created["id"],
+            w=wid,
+            u=rid,
+        )
+    ).scalar_one()
+    assert newer is True, "the invitation is newer than the removal, so only its creator is left to refuse it"
+    token = parse_qs(urlparse(created["delivery"]["accept_url"]).query)["token"][0]
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, r_subject, token, "r@example.com")
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, rid) == ("owner", "revoked")
+    assert await _pending(pg, wid) == 0
+
+    # The same invitation from an owner who is still in IS the way back.
+    created = await invitation_for_himself(owner_context)
+    token = parse_qs(urlparse(created["delivery"]["accept_url"]).query)["token"][0]
+    reply = await _accept_as(pg, monkeypatch, r_subject, token, "r@example.com")
+    assert reply["status"] == "accepted"
+    assert await _membership(pg, wid, rid) == ("viewer", "active")
+
+
 async def test_removal_stamps_after_the_lock_wait_so_an_invitation_made_during_it_is_dead(
     pg, monkeypatch
 ):
