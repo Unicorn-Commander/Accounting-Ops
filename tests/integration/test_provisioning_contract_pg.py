@@ -564,7 +564,7 @@ async def test_jit_role_comes_from_answer_not_claims(pg, monkeypatch, role, memb
     assert tuple(row) == (old_id, "viewer")
 
 
-async def test_paused_stays_paused_and_revoked_needs_positive_answer(pg):
+async def test_paused_stays_paused_and_revoked_stays_revoked(pg):
     body = await pg.create()
     wid = pg.workspaces[-1]
     uid, subject = await pg.person()
@@ -593,6 +593,11 @@ async def test_paused_stays_paused_and_revoked_needs_positive_answer(pg):
         EntitlementResult("not_entitled"),
         EntitlementResult("unavailable"),
         EntitlementResult("entitled", org_id=body["org_id"], org_role=""),
+        # AOREM-1: even a fresh, fully entitled owner/admin answer at sign-in is
+        # not a way back. A removal is undone only by an accepted invitation or an
+        # owner's re-add, never by the entitled JIT path.
+        EntitlementResult("entitled", org_id=body["org_id"], org_role="owner"),
+        EntitlementResult("entitled", org_id=body["org_id"], org_role="admin"),
     ):
         client.fetch.return_value = verdict
         await onboarding.ensure_entitled_workspace(ctx, "fixture", entitlement_client=client)
@@ -603,17 +608,6 @@ async def test_paused_stays_paused_and_revoked_needs_positive_answer(pg):
                 u=uid,
             )
         ).scalar_one() == "revoked"
-    client.fetch.return_value = EntitlementResult(
-        "entitled", org_id=body["org_id"], org_role="owner"
-    )
-    await onboarding.ensure_entitled_workspace(ctx, "fixture", entitlement_client=client)
-    assert (
-        await pg.sql(
-            "SELECT status FROM public.workspace_membership WHERE workspace_id = :w AND user_id = :u",
-            w=wid,
-            u=uid,
-        )
-    ).scalar_one() == "active"
     assert await pg.revoked(pid)
 
 
@@ -862,15 +856,14 @@ async def test_an_ordinary_member_gets_a_seat_only_when_the_setting_names_a_role
         # In the organization, no seat in its books: no membership and no workspace made for them.
         assert result.state == "not_entitled" and made == 0
         assert await _membership(pg, wid, uid) is None
-    # Removed by the control plane, then still on the organization's list at the next sign-in.
+    # Removed by the control plane, then still on the organization's list at the
+    # next sign-in. AOREM-1: a revoked membership stays revoked even when the
+    # deployment names a member role; the member path is not a way back either.
     await pg.create(body)
     await pg.seat(wid, uid, role="cpa")
     assert (await pg.remove(wid, subject)).status_code == 204
     await sign_in()
-    # Coming back is starting again: the role the deployment names, not the one held before.
-    assert await _membership(pg, wid, uid) == (
-        (member_role, "active") if member_role else ("cpa", "revoked")
-    )
+    assert await _membership(pg, wid, uid) == ("cpa", "revoked")
 
 
 async def test_a_remembered_answer_saves_the_call_and_never_brings_anyone_back(pg, monkeypatch):
@@ -902,12 +895,14 @@ async def test_a_remembered_answer_saves_the_call_and_never_brings_anyone_back(p
     await sign_in()
     assert client.fetch.await_count == 2
     assert await _membership(pg, wid, uid) == ("owner", "revoked")
-    # Only a fresh "yes" brings the person back, and never the key that was revoked.
+    # AOREM-1: not even a fresh "yes" brings the person back through sign-in, and
+    # the key that was revoked stays revoked. The ways back are an accepted
+    # invitation or an owner's re-add (covered by the AOREM-2 tests below).
     provisioning.forget_answers()
     client.fetch.return_value = _answering(body["org_id"], "owner")
     await sign_in()
     assert client.fetch.await_count == 3
-    assert await _membership(pg, wid, uid) == ("owner", "active")
+    assert await _membership(pg, wid, uid) == ("owner", "revoked")
     assert await pg.revoked(pid)
 
 
@@ -1009,6 +1004,63 @@ async def test_an_accepted_invitation_starts_a_removed_membership_again(pg, monk
     assert (str(uid), "active", "bookkeeper") in {
         (row["user_id"], row["status"], row["role"]) for row in listed
     }
+
+
+async def test_signin_never_reseats_a_removed_member(pg, monkeypatch):
+    # AOREM-1: an entitled sign-in (the JIT path behind GET /api/me/workspaces
+    # and every MCP request) must not undo a removal. The person keeps the
+    # existing 403 for that workspace; their other workspaces are unaffected.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="owner")
+    bearer = "fictional-static-token-" * 3
+    monkeypatch.setattr(
+        auth,
+        "_service_tokens_cache",
+        {bearer: dict(uc_uid=subject, agent_id="fixture", workspace_ids=frozenset({wid}))},
+    )
+    # REST: the membership gate (resolve_workspace) lets them in while active.
+    assert (
+        await pg.client.get(f"/api/workspaces/{wid}", headers={"Authorization": f"Bearer {bearer}"})
+    ).status_code == 200
+    assert (await pg.remove(wid, subject)).status_code == 204
+
+    client = SimpleNamespace(fetch=AsyncMock(return_value=_answering(str(wid), "owner")))
+
+    async def sign_in():
+        return await onboarding.ensure_entitled_workspace(
+            _signed_in(subject), "fixture", entitlement_client=client
+        )
+
+    # The exact call the MCP gate makes (app/mcp_auth.py) seats nobody: it is
+    # "not_entitled", never "existing"/"provisioned", so the MCP request falls
+    # through to the same membership gate that answers REST.
+    assert (await sign_in()).state == "not_entitled"
+    assert await _membership(pg, wid, uid) == ("owner", "revoked")
+    # An admin answer is no way back either.
+    client.fetch.return_value = _answering(str(wid), "admin")
+    assert (await sign_in()).state == "not_entitled"
+    assert await _membership(pg, wid, uid) == ("owner", "revoked")
+    # Neither is the deployment naming a member role for an ordinary member.
+    monkeypatch.setenv("PROVISIONING_MEMBER_ROLE", "viewer")
+    client.fetch.return_value = _answering(str(wid), "member")
+    await sign_in()
+    assert await _membership(pg, wid, uid) == ("owner", "revoked")
+
+    # REST + MCP share this gate: a revoked membership is not a member (403).
+    with pytest.raises(HTTPException) as exc:
+        await tenancy._resolve_membership(subject, wid)
+    assert exc.value.status_code == 403
+    assert (
+        await pg.client.get(f"/api/workspaces/{wid}", headers={"Authorization": f"Bearer {bearer}"})
+    ).status_code == 403
+
+    # Other workspaces are unaffected: an active seat elsewhere still resolves.
+    await pg.create()
+    other = pg.workspaces[-1]
+    await pg.seat(other, uid, role="viewer")
+    assert (await tenancy._resolve_membership(subject, other))[0] == "viewer"
 
 
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):

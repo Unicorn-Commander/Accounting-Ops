@@ -404,6 +404,12 @@ async def ensure_jit_membership(auth, bearer, entitlement_client=None):
             return EntitledProvisioningResult(
                 "existing", workspace_id=seat.id, slug=seat.slug, display_name=seat.display_name
             )
+        if seat is not None and seat.status == "revoked":
+            # Removed by an owner or the control plane: an entitled sign-in never
+            # re-seats a revoked membership (AOREM-1). The ways back are an
+            # accepted invitation or an owner's re-add, never this path. Only this
+            # workspace is declined; the caller's other workspaces are untouched.
+            return EntitledProvisioningResult("not_entitled")
         role = role_after(
             answer.org_role, seat.role if seat else None, seat.status if seat else None
         )
@@ -423,6 +429,7 @@ async def ensure_jit_membership(auth, bearer, entitlement_client=None):
             ON CONFLICT ON CONSTRAINT uq_workspace_membership DO UPDATE
             SET role = EXCLUDED.role, status = 'active'
             WHERE workspace_membership.status != 'suspended'
+              AND workspace_membership.status != 'revoked'
               AND (workspace_membership.status != 'active'
                    OR workspace_membership.role != EXCLUDED.role)
         """),
