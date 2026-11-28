@@ -112,7 +112,6 @@ def render_invoice_html(view: dict[str, Any]) -> str:
     footer = str(view.get("footer_line") or "magicunicorn.dev · Charleston, SC")
     number = str(view.get("invoice_number") or "DRAFT")
     total = view.get("total") or view.get("balance_due") or "0"
-    due_label = str(pres.get("due_label") or "on receipt")
     issued = str(view.get("issue_date") or "")
     logo = _resolve_logo(view.get("logo_url"), number)
     customer = str(view.get("customer_name") or "Client")
@@ -133,6 +132,11 @@ def render_invoice_html(view: dict[str, Any]) -> str:
 
     subtotal = view.get("subtotal") if view.get("subtotal") is not None else total
     tax = view.get("tax_total") if view.get("tax_total") is not None else "0"
+    discount_raw = view.get("discount_total")
+    try:
+        has_discount = Decimal(str(discount_raw if discount_raw is not None else "0")) > 0
+    except Exception:
+        has_discount = False
     pay_url = view.get("hosted_pay_url") or view.get("public_url") or ""
     pay_connected = bool(view.get("hosted_pay_url"))
     if pay_connected:
@@ -156,10 +160,12 @@ def render_invoice_html(view: dict[str, Any]) -> str:
             extra += f"<ul>{items}</ul>"
         qty = line.get("quantity") if line.get("quantity") is not None else 1
         amount = line.get("amount") if line.get("amount") is not None else total
+        unit_price = line.get("unit_price")
         line_rows.append(
             "<div class=\"row\">"
             f"<div><div class=\"t\">{_esc(desc)}</div>{extra}</div>"
             f"<div class=\"r\">{_esc(_qty(qty))}</div>"
+            f"<div class=\"r\">{_esc(_money(unit_price, currency) if unit_price is not None else '—')}</div>"
             f"<div class=\"r\"><b>{_esc(_money(amount, currency))}</b></div>"
             "</div>"
         )
@@ -202,9 +208,23 @@ def render_invoice_html(view: dict[str, Any]) -> str:
     meta_bits = []
     if issued:
         meta_bits.append(f"Issued <b>{_esc(issued)}</b>")
+    due_date_raw = view.get("due_date")
+    if due_date_raw is not None:
+        # "Due on receipt" is only truthful when payment is actually due on the
+        # issue date; otherwise the customer sees the real due date.
+        if str(due_date_raw) == str(issued):
+            meta_bits.append("Due <b>on receipt</b>")
+        else:
+            meta_bits.append(f"Due <b>{_esc(due_date_raw)}</b>")
     if pres.get("meta"):
         meta_bits.append(_esc(pres.get("meta")))
     meta = "<br>".join(meta_bits)
+
+    discount_rows = ""
+    if has_discount:
+        discount_rows = (
+            f'<tr><td>Discount</td><td>-{_esc(_money(discount_raw, currency))}</td></tr>'
+        )
 
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -242,7 +262,7 @@ main{{padding:30px 48px 0;flex:1}}
 .parties .v{{font-size:12.5px;color:var(--soft)}}
 .parties .v b{{color:var(--ink);font-size:13.5px}}
 .items{{margin-top:28px;border:1px solid var(--line);border-radius:14px;overflow:hidden}}
-.items .head,.items .row{{display:grid;grid-template-columns:1fr 60px 120px;gap:16px;padding:12px 20px}}
+ .items .head,.items .row{{display:grid;grid-template-columns:1fr 60px 100px 120px;gap:16px;padding:12px 20px}}
 .items .head{{background:#fafafc;font-size:10.5px;letter-spacing:1.6px;text-transform:uppercase;color:var(--faint);font-weight:600}}
 .items .row{{padding:18px 20px}}
 .items .t{{font-weight:700;font-size:14.5px}}
@@ -278,24 +298,25 @@ footer{{padding:22px 48px 26px;margin-top:24px;border-top:1px solid var(--line);
     <div><div class="n1">{_esc(product)}</div><div class="n2">{_esc(product_line)}</div></div></div>
    <div class="tag">INVOICE · {_esc(number)}</div>
   </div>
-  <div class="amount">
-   <div><div class="lbl">Amount due</div><div class="big">{_esc(_money(view.get("balance_due") if view.get("balance_due") is not None else total, currency))}</div>
-    <div class="due">Due <b>{_esc(due_label)}</b> · pay by ACH or card</div></div>
-   <div class="meta">{meta}</div>
-  </div>
+   <div class="amount">
+    <div><div class="lbl">Amount due</div><div class="big">{_esc(_money(view.get("balance_due") if view.get("balance_due") is not None else total, currency))}</div>
+     <div class="due">pay by ACH or card</div></div>
+    <div class="meta">{meta}</div>
+   </div>
  </section>
  <div class="rule"></div>
  <main>
   <div class="parties">{''.join(parties)}</div>
   <div class="items">
-   <div class="head"><div>What you're paying for</div><div class="r">Qty</div><div class="r">Amount</div></div>
+    <div class="head"><div>What you're paying for</div><div class="r">Qty</div><div class="r">Unit</div><div class="r">Amount</div></div>
    {''.join(line_rows)}
   </div>
   <div class="totals"><table>
-   <tr><td>Subtotal</td><td>{_esc(_money(subtotal, currency))}</td></tr>
-   <tr><td>Tax</td><td>{_esc(_money(tax, currency))}</td></tr>
-   <tr class="sum"><td>Total due</td><td>{_esc(_money(total, currency))}</td></tr>
-  </table></div>
+    <tr><td>Subtotal</td><td>{_esc(_money(subtotal, currency))}</td></tr>
+    {discount_rows}
+    <tr><td>Tax</td><td>{_esc(_money(tax, currency))}</td></tr>
+    <tr class="sum"><td>Total due</td><td>{_esc(_money(total, currency))}</td></tr>
+   </table></div>
   {two}
   <div class="pay"><div><div class="p1">Pay {_esc(_money(view.get("balance_due") if view.get("balance_due") is not None else total, currency))} securely</div><div class="p2">{pay_detail}</div></div>{pay_button}</div>
  </main>
