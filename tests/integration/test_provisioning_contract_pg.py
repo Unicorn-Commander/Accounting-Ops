@@ -1063,6 +1063,63 @@ async def test_signin_never_reseats_a_removed_member(pg, monkeypatch):
     assert (await tenancy._resolve_membership(subject, other))[0] == "viewer"
 
 
+async def test_removal_cancels_pending_invitations_case_insensitively(pg, monkeypatch):
+    # AOREM-3: removal ends what could undo it. Pending invitations for this
+    # workspace are cancelled with the email compared lower-case on BOTH sides,
+    # so a pre-removal link cannot re-seat the person (accept is refused).
+    from starlette.requests import Request
+
+    await pg.create()
+    wid = pg.workspaces[-1]
+    owner_uid, owner_subject = await pg.person()
+    await pg.seat(wid, owner_uid, role="owner")
+    uid, subject = await pg.person()
+    await pg.sql("UPDATE public.user_account SET email = 'Bob@Example.com' WHERE id = :u", u=uid)
+    await pg.seat(wid, uid, role="viewer")
+    actor = tenancy.WorkspaceContext(wid, "fixture", "owner", owner_subject, None, None, False)
+
+    tokens = {}
+    for label, stored in (("mixed", "Bob@Example.com"), ("lower", "bob@example.com")):
+        token = f"fictional-invitation-token-{label}-" + uuid4().hex
+        tokens[label] = token
+        await pg.sql(
+            """
+            INSERT INTO public.workspace_invitation
+                (id, workspace_id, email, role, token_hash, expires_at, created_by_uc_uid)
+            VALUES (:id, :w, :email, CAST('viewer' AS workspace_role), :hash,
+                    now() + interval '1 day', :by)
+            """,
+            id=uuid4(),
+            w=wid,
+            email=stored,
+            hash=hashlib.sha256(token.encode()).hexdigest(),
+            by=owner_subject,
+        )
+
+    caller = auth.AuthContext(subject, None, (), {"email": "bob@example.com", "email_verified": True})
+    monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=caller))
+    monkeypatch.setattr(members, "_token_email_verified", lambda claims: True)
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fictional")]})
+    # Before the removal the link works; it is the removal that must kill the rest.
+    assert (await members.accept_invitation(request=request, token=tokens["lower"]))["status"] == "accepted"
+
+    # Removal cancels the still-pending mixed-case invitation (lower on both sides).
+    await members.remove_member(wid, uid, actor)
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+    pending = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+    assert pending == 0
+    with pytest.raises(HTTPException) as exc:
+        await members.accept_invitation(request=request, token=tokens["mixed"])
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+
+
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):
     # What Ops-Center sends for such an organization: an empty subject. Also a null plan tier
     # and a name longer than this app keeps.

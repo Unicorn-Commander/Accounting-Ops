@@ -202,14 +202,16 @@ async def remove_person(
                 ),
             },
         )
-        # Invitation emails are lower-cased on write. A person with no email on
-        # file has nothing to match; acceptance needs a verified email anyway.
+        # Invitation emails are lower-cased on write, but compare lower on BOTH
+        # sides so a legacy or hand-seeded mixed-case invitation row is still
+        # matched (AOREM-3). A person with no email on file has nothing to match;
+        # acceptance needs a verified email anyway.
         cancelled = (
             await session.execute(
                 text("""
             UPDATE public.workspace_invitation SET cancelled_at = clock_timestamp()
             WHERE workspace_id = :wid AND accepted_at IS NULL AND cancelled_at IS NULL
-              AND email = (SELECT lower(email) FROM public.user_account WHERE id = :uid)
+              AND lower(email) = (SELECT lower(email) FROM public.user_account WHERE id = :uid)
             RETURNING id
         """),
                 params,
