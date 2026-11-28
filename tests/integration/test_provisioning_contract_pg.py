@@ -135,9 +135,14 @@ class Harness:
         assert response.status_code == 200
         return body
 
-    async def remove(self, wid, subject):
-        return await self.client.delete(
-            f"/api/v1/provisioning/workspaces/{wid}/members/{subject}", headers=self.headers()
+    async def remove(self, wid, subject, body=None):
+        # httpx's delete() shortcut takes no body; DELETE carries the optional
+        # email through request() instead (AOREM-R2-3).
+        return await self.client.request(
+            "DELETE",
+            f"/api/v1/provisioning/workspaces/{wid}/members/{subject}",
+            headers=self.headers(),
+            json=body,
         )
 
     async def revoked(self, pid):
@@ -1293,6 +1298,81 @@ async def test_acceptance_of_pre_removal_invitation_is_refused_and_dead(pg, monk
             "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
         )
     ).scalar_one() is None
+
+
+async def test_removal_of_account_without_membership_leaves_revoked_trace(pg, monkeypatch):
+    # AOREM-R2-3 (finding 1): a control-plane removal of a subject WITH an
+    # account but NO membership row inserts a revoked row (lowest role, no
+    # entity scope, revoked_at set) in the same transaction, so a later
+    # entitled sign-in and an old invitation are both refused.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.sql("UPDATE public.user_account SET email = 'robin@example.com' WHERE id = :u", u=uid)
+    old = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
+    assert (await pg.remove(wid, subject)).status_code == 204
+    row = (
+        await pg.sql(
+            "SELECT role::text, status, revoked_at, entity_scope "
+            "FROM public.workspace_membership WHERE workspace_id = :w AND user_id = :u",
+            w=wid, u=uid,
+        )
+    ).first()
+    assert (row[0], row[1], row[3]) == ("viewer", "revoked", None)
+    assert row[2] is not None
+
+    # The trace row is a removal to the JIT path: an entitled owner answer
+    # seats nobody.
+    ctx = auth.AuthContext(subject, None, (), {}, may_autoprovision=True)
+    client = SimpleNamespace(
+        fetch=AsyncMock(
+            return_value=EntitlementResult("entitled", org_id=str(wid), org_role="owner")
+        )
+    )
+    assert (
+        await onboarding.ensure_entitled_workspace(ctx, "fixture", entitlement_client=client)
+    ).state == "not_entitled"
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+
+    # And the pre-removal invitation is dead (fence refuses it).
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, subject, old, "robin@example.com")
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+
+
+async def test_delete_without_account_cancels_invitations_only_when_email_given(pg):
+    # AOREM-R2-3 (finding 1, no-account half): the DELETE accepts an OPTIONAL
+    # email; without it the answer is 204 and nothing local changes (Ops-Center
+    # is the authority for a subject with no account here). With it, pending
+    # invitations to that email are cancelled, compared lower-case on BOTH
+    # sides (Bob@Example.com row vs bob@example.com body).
+    await pg.create()
+    wid = pg.workspaces[-1]
+    token = await _seed_invitation(
+        pg, wid, "Bob@Example.com", "viewer", "owner@example.com"
+    )
+    assert (await pg.remove(wid, "nobody@example.com")).status_code == 204
+    pending = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+    assert pending == 1, "no body must change nothing (the documented limit)"
+    assert (
+        await pg.remove(wid, "nobody@example.com", body={"email": "bob@example.com"})
+    ).status_code == 204
+    pending = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+    assert pending == 0
+    assert token  # the link exists; it is simply dead now
 
 
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):

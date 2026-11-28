@@ -67,6 +67,7 @@ async def remove_person(
     subject: str | None = None,
     user_id: UUID | None = None,
     actor: WorkspaceContext | None = None,
+    email: str | None = None,
 ) -> dict:
     """End membership, revoke scoped PATs, and record a receipt atomically.
 
@@ -79,6 +80,24 @@ async def remove_person(
     for this workspace and not yet accepted is cancelled, so an old link does
     not bring them back. The owner's next invitation starts the membership again.
     A paused owner cannot act, so only active owners count as "the last owner".
+
+    A removal leaves a trace when it can (AOREM-R2-3): a control-plane removal
+    of a subject WITH an account but NO membership row inserts a revoked row
+    (lowest role, no entity scope, ``revoked_at`` set from the database clock)
+    so a later sign-in JIT sees a removal, not an empty slate. For a subject
+    with NO account there is no key to a membership row: the caller may send
+    an optional email in the body and pending invitations to that email are
+    cancelled; without it nothing local can be done. That is the accepted
+    limit — Ops-Center is the authority for such a subject, and the entitlement
+    answer at sign-in is the gate there (no account means no seat to revoke,
+    and a later sign-in seats nothing unless Ops-Center says so).
+
+    Lock order (AOREM-R2-4, the one order shared with invitation accept in
+    app/api/members.py): (1) the workspace advisory lock (seed 218) where this
+    caller takes it, (2) the target's ``user_account`` row FOR UPDATE,
+    (3) the ``workspace_membership`` row FOR UPDATE, (4) the
+    ``workspace_invitation`` rows (locked and revoked unconditionally).
+    Accept takes (2), (3), (4) in the same order, so the two never deadlock.
     """
     if actor is not None:
         require_role(actor, "admin")
@@ -113,6 +132,43 @@ async def remove_person(
         if person is None:
             if actor is not None:
                 raise HTTPException(404, "No such member")
+            # AOREM-R2-3: no account key means no membership row can record
+            # the removal; the only local trace left is cancelling pending
+            # invitations, and only when the caller named the email. Both
+            # sides lower-case: invitation rows are written lower-cased, but
+            # a legacy or hand-seeded mixed-case row must still match.
+            if email:
+                await session.execute(
+                    text("SELECT set_config('app.current_workspace', :wid, true)"),
+                    {"wid": str(workspace_id)},
+                )
+                orphaned = (
+                    await session.execute(
+                        text("""
+                    UPDATE public.workspace_invitation SET cancelled_at = clock_timestamp()
+                    WHERE workspace_id = :wid AND accepted_at IS NULL AND cancelled_at IS NULL
+                      AND lower(email) = lower(:email)
+                    RETURNING id
+                """),
+                        {"wid": workspace_id, "email": email},
+                    )
+                ).all()
+                for invitation in orphaned:
+                    await session.execute(
+                        text("""
+                        INSERT INTO public.membership_audit (
+                            workspace_id, actor_uc_uid, action, invited_email,
+                            invitation_id, occurred_at
+                        ) VALUES (:wid, :actor, 'invitation_cancel', :email,
+                                  :invitation, clock_timestamp())
+                    """),
+                        {
+                            "wid": workspace_id,
+                            "actor": "ops-center",
+                            "email": email.strip().lower(),
+                            "invitation": invitation.id,
+                        },
+                    )
             return {"revoked_pat_count": 0, "static_service_token_count": 0}
         params = {"wid": workspace_id, "uid": person.id}
         member = (

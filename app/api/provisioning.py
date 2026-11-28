@@ -167,9 +167,27 @@ async def patch_workspace(workspace_id: UUID, body: WorkspacePatch):
         return {"workspace_id": str(row.id), "status": body.state}
 
 
+class MemberDelete(BaseModel):
+    # AOREM-R2-3: only meaningful when the subject has NO account here yet.
+    # It names the email whose pending invitations this removal cancels.
+    email: str | None = Field(default=None, max_length=255)
+
+
 @router.delete("/{workspace_id}/members/{subject}", status_code=204)
-async def delete_member(workspace_id: UUID, subject: str):
-    receipt = await remove_person(workspace_id, subject=subject)
+async def delete_member(workspace_id: UUID, subject: str, body: MemberDelete | None = None):
+    """Remove a person; 204 whether or not anything local changed.
+
+    A subject WITH an account but no membership row leaves a revoked trace
+    row. A subject with NO account and no ``email`` in the body changes
+    nothing here — the accepted limit: Ops-Center is the authority for such a
+    subject, and the entitlement answer at sign-in is the gate (no account
+    means no seat to revoke, and a later sign-in seats nothing unless
+    Ops-Center says so). With an ``email``, pending invitations to that email
+    (compared lower-case on both sides) are cancelled.
+    """
+    receipt = await remove_person(
+        workspace_id, subject=subject, email=(body.email if body else None)
+    )
     # 204 has no body; counts are still available to the caller and in audit.
     return Response(
         status_code=204,
