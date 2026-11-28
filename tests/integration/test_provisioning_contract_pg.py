@@ -1681,6 +1681,75 @@ async def test_accept_and_removal_overlap_finishes_without_deadlock(pg, monkeypa
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
 
+async def test_migration_0024_backfills_revoked_rows_and_rolls_back(pg):
+    # AOREM-R2-1: the migration's own functions, run on the real database in a
+    # transaction that is rolled back: downgrade drops the column, upgrade adds it and
+    # stamps every revoked row (and only those), and a second upgrade changes nothing
+    # it should not.
+    import importlib.util
+    import pathlib
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "migrations/public/versions/0024_membership_revoked_at.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0024", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    await pg.create()
+    wid = pg.workspaces[-1]
+    people = [(await pg.person())[0] for _ in range(3)]
+
+    def has_column(connection):
+        return connection.execute(
+            text(
+                "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name = 'workspace_membership' AND column_name = 'revoked_at'"
+            )
+        ).scalar_one()
+
+    def round_trip(connection):
+        # DDL takes the table lock: fail fast if something else holds it, never hang.
+        connection.execute(text("SET LOCAL lock_timeout = '10s'"))
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+            assert has_column(connection) == 0
+            for person, status in zip(people, ("revoked", "active", "suspended")):
+                connection.execute(
+                    text(
+                        "INSERT INTO public.workspace_membership "
+                        "(id, workspace_id, user_id, role, status) VALUES "
+                        "(gen_random_uuid(), :w, :u, CAST('viewer' AS workspace_role), :s)"
+                    ),
+                    {"w": wid, "u": person, "s": status},
+                )
+            migration.upgrade()
+            assert has_column(connection) == 1
+            migration.upgrade()
+            return {
+                row.status: row.fresh
+                for row in connection.execute(
+                    text(
+                        "SELECT status, "
+                        "revoked_at > clock_timestamp() - interval '1 minute' AS fresh "
+                        "FROM public.workspace_membership WHERE workspace_id = :w"
+                    ),
+                    {"w": wid},
+                )
+            }
+
+    async with pg.owner.connect() as connection:
+        transaction = await connection.begin()
+        try:
+            stamped = await connection.run_sync(round_trip)
+        finally:
+            await transaction.rollback()
+    assert stamped == {"revoked": True, "active": None, "suspended": None}
+
+
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):
     # What Ops-Center sends for such an organization: an empty subject. Also a null plan tier
     # and a name longer than this app keeps.

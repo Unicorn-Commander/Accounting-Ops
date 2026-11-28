@@ -9,20 +9,33 @@ BEFORE that moment (an invitation created earlier, a delayed provisioning
 call) can bring it back, and anything issued AFTER it (a fresh invitation)
 can. ``revoked_at TIMESTAMPTZ NULL`` records that moment from the DATABASE
 clock (``clock_timestamp()``); the invitation's ``created_at`` comes from the
-same clock, so the comparison is same-source.
+same server's clock (``now()``), so the comparison is same-source.
 
-Backfill: existing revoked rows get ``revoked_at = clock_timestamp()`` at
-migration time. The backfill UPDATE must be RE-RUN after any roll back and
-roll forward: an old image (pre-this-change) writes ``status='revoked'`` with
-a NULL ``revoked_at``, and a revoked row with a NULL ``revoked_at`` is CLOSED
-(no revive predicate accepts it), so those rows would otherwise never be
-revivable through the time fence.
+Backfill: every existing revoked row is stamped with the migration time, so a
+pending invitation created before the release no longer restarts a person who
+was removed before it (the owner invites again).
 
-Additive and reversible. Grants/RLS: the runtime role holds TABLE-LEVEL
-``GRANT SELECT, INSERT, UPDATE ON public.workspace_membership`` (public/0003
-upgrade step 2) which covers new columns automatically, and the table has no
-RLS policies (public/0003 RLS_TABLES does not list it) — same as 0015, no
-extra grant or policy needed.
+ROLL BACK AND ROLL FORWARD: when only the image goes back (the column stays),
+re-run this statement after rolling forward. It stamps EVERY revoked row, not
+only the ones with no moment:
+
+    UPDATE public.workspace_membership
+       SET revoked_at = clock_timestamp() WHERE status = 'revoked';
+
+The old image writes ``status='revoked'`` without a ``revoked_at`` (a revoked
+row with no moment is CLOSED: no restart accepts it), it re-seats revoked rows
+at sign-in without clearing their old moment, and it removes them again
+leaving that old moment. A row stamped before the old image ran would
+otherwise let an invitation created in between restart a person the old image
+removed later. Anyone the old image re-admitted meanwhile is active and has to
+be removed again.
+
+Additive and reversible (``downgrade`` drops the column). An image that does
+not know the column keeps working against it. Grants/RLS: the runtime role
+holds TABLE-LEVEL ``GRANT SELECT, INSERT, UPDATE ON public.workspace_membership``
+(public/0003 upgrade step 2) which covers new columns automatically, and the
+table has no RLS policies (public/0003 RLS_TABLES does not list it), the same
+as 0015, so no extra grant or policy is needed.
 """
 from collections.abc import Sequence
 
@@ -57,13 +70,13 @@ def upgrade() -> None:
             "ALTER TABLE public.workspace_membership "
             "ADD COLUMN revoked_at TIMESTAMPTZ NULL"
         )
-    # Idempotent backfill (also the statement to re-run after a roll back +
-    # roll forward, see the docstring): every revoked row without a moment
-    # gets one, from the database clock.
+    # The backfill, and the same statement to re-run after a roll back + roll
+    # forward (see the docstring): every revoked row is stamped from the
+    # database clock.
     op.execute(
         "UPDATE public.workspace_membership "
         "SET revoked_at = clock_timestamp() "
-        "WHERE status = 'revoked' AND revoked_at IS NULL"
+        "WHERE status = 'revoked'"
     )
 
 
