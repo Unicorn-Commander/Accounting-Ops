@@ -1375,6 +1375,79 @@ async def test_delete_without_account_cancels_invitations_only_when_email_given(
     assert token  # the link exists; it is simply dead now
 
 
+async def test_accept_and_removal_overlap_finishes_without_deadlock(pg, monkeypatch):
+    # AOREM-R2-4 (finding 3): accept and removal take the SAME lock order
+    # (user_account, then membership, then invitation). The overlap is forced:
+    # the accept pauses right after its membership FOR UPDATE (holding the
+    # user_account + membership locks); the removal runs inside that window
+    # and blocks behind the accept instead of deadlocking (40P01). Both
+    # finish; the end state is removed-or-accepted-then-removed, never an
+    # active membership racing past the removal.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.sql("UPDATE public.user_account SET email = 'robin@example.com' WHERE id = :u", u=uid)
+    await pg.seat(wid, uid, role="viewer")
+    token = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
+    monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=auth.AuthContext(
+        subject, None, (), {"email": "robin@example.com", "email_verified": True}
+    )))
+    monkeypatch.setattr(members, "_token_email_verified", lambda claims: True)
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fictional")]})
+
+    accept_paused = asyncio.Event()
+    accept_release = asyncio.Event()
+
+    class PausedMembershipAccept(AsyncSession):
+        """Pauses right after the accept's membership FOR UPDATE read."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._held = False
+
+        async def execute(self, statement, *args, **kwargs):
+            sql = str(statement)
+            result = await super().execute(statement, *args, **kwargs)
+            if (
+                not self._held
+                and "public.workspace_membership" in sql
+                and "FOR UPDATE" in sql
+            ):
+                self._held = True
+                accept_paused.set()
+                await asyncio.wait_for(accept_release.wait(), 30)
+            return result
+
+    monkeypatch.setattr(
+        members, "SessionLocal",
+        async_sessionmaker(pg.runtime, expire_on_commit=False, class_=PausedMembershipAccept),
+    )
+    accept_task = asyncio.create_task(members.accept_invitation(request=request, token=token))
+    await asyncio.wait_for(accept_paused.wait(), 30)
+    removal = asyncio.create_task(member_removal.remove_person(wid, subject=subject))
+    await asyncio.sleep(0.5)
+    assert not removal.done(), "the removal must block behind the accept's locks, not deadlock"
+    accept_release.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(accept_task, removal, return_exceptions=True), 30
+    )
+    for r in results:
+        assert not isinstance(r, BaseException) or (
+            isinstance(r, HTTPException) and r.status_code in (404, 409, 410)
+        ), f"the overlap produced an unexpected outcome: {r!r}"
+    status = (
+        await pg.sql(
+            "SELECT status FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one()
+    assert status == "revoked", (
+        "the removal ran after the accept committed; the person must not end active"
+    )
+
+
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):
     # What Ops-Center sends for such an organization: an empty subject. Also a null plan tier
     # and a name longer than this app keeps.

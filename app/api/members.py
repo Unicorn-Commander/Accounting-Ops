@@ -907,10 +907,17 @@ async def accept_invitation(
 
             # Authenticated path — provision user_account if missing, then
             # insert/update workspace_membership.
+            # AOREM-R2-4 lock order (the one order, shared with
+            # member_removal.remove_person): recipient's user_account FOR
+            # UPDATE first, then the membership, then the invitation. Removal
+            # additionally takes its advisory lock (seed 218) before all of
+            # these, where it is today; accept takes no advisory lock, so the
+            # two paths can never take two shared rows in opposite orders.
             user_row = (
                 await session.execute(
                     text(
-                        "SELECT id, email FROM public.user_account WHERE uc_uid = :uc"
+                        "SELECT id, email FROM public.user_account "
+                        "WHERE uc_uid = :uc FOR UPDATE"
                     ),
                     {"uc": auth_ctx.uc_uid},
                 )
@@ -991,6 +998,7 @@ async def accept_invitation(
                         SELECT role::text AS role, entity_scope, status
                         FROM public.workspace_membership
                         WHERE workspace_id = :wid AND user_id = :uid
+                        FOR UPDATE
                         """
                     ),
                     {"wid": str(inv.workspace_id), "uid": str(user_id)},
