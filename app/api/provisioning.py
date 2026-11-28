@@ -168,8 +168,9 @@ async def patch_workspace(workspace_id: UUID, body: WorkspacePatch):
 
 
 class MemberDelete(BaseModel):
-    # AOREM-R2-3: only meaningful when the subject has NO account here yet.
-    # It names the email whose pending invitations this removal cancels.
+    # AOREM-R2-3: the address whose pending invitations this removal cancels, in
+    # addition to the one on the person's account. It is what reaches a subject
+    # that has no account here yet (and an account with no email on file).
     email: str | None = Field(default=None, max_length=255)
 
 
@@ -179,11 +180,12 @@ async def delete_member(workspace_id: UUID, subject: str, body: MemberDelete | N
 
     A subject WITH an account but no membership row leaves a revoked trace
     row. A subject with NO account and no ``email`` in the body changes
-    nothing here — the accepted limit: Ops-Center is the authority for such a
-    subject, and the entitlement answer at sign-in is the gate (no account
-    means no seat to revoke, and a later sign-in seats nothing unless
+    nothing here. That is the accepted limit: Ops-Center is the authority for
+    such a subject, and the entitlement answer at sign-in is the gate (no
+    account means no seat to revoke, and a later sign-in seats nothing unless
     Ops-Center says so). With an ``email``, pending invitations to that email
-    (compared lower-case on both sides) are cancelled.
+    (compared lower-case on both sides) are cancelled, for a subject with an
+    account as well. Ops-Center should always send it.
     """
     receipt = await remove_person(
         workspace_id, subject=subject, email=(body.email if body else None)
@@ -424,9 +426,10 @@ async def ensure_jit_membership(auth, bearer, entitlement_client=None):
             )
         if seat is not None and seat.status == "revoked":
             # Removed by an owner or the control plane: an entitled sign-in never
-            # re-seats a revoked membership (AOREM-1). The ways back are an
-            # accepted invitation or an owner's re-add, never this path. Only this
-            # workspace is declined; the caller's other workspaces are untouched.
+            # re-seats a revoked membership (AOREM-1). The way back is an
+            # invitation created after the removal and accepted, never this path.
+            # Only this workspace is declined; the caller's other workspaces are
+            # untouched.
             return EntitledProvisioningResult("not_entitled")
         role = role_after(
             answer.org_role, seat.role if seat else None, seat.status if seat else None

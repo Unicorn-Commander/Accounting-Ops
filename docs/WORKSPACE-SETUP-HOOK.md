@@ -69,8 +69,9 @@ All routes are mounted under `/api/v1/provisioning/workspaces` only when `provis
 - **Code**: `app/api/provisioning.py:153-167`
 
 ### DELETE `/api/v1/provisioning/workspaces/{workspace_id}/members/{subject}`
-- **Purpose**: Remove a member from a workspace
-- **Code**: `app/api/provisioning.py:170-180`
+- **Purpose**: Remove a member from a workspace. The removal sticks: the membership row stays, revoked and dated (`revoked_at`, database clock), and no later sign-in, token or invitation issued before that moment brings the person back. The ways back are an invitation created after the removal by an owner or admin who is still in, nothing else.
+- **Body (optional)**: `{"email": "<the person's address>"}`. Pending invitations to that address are cancelled (compared lower-case on both sides), in addition to those to the address on the account. Ops-Center should always send it: a subject that has never signed in has no account here, so without the email there is nothing local to remove (204, nothing changes) and the entitlement answer at sign-in is the only gate.
+- **Code**: `app/api/provisioning.py:176-198`, `app/security/member_removal.py`
 
 ## (4) Changes When PROVISIONING_ENABLED is On
 

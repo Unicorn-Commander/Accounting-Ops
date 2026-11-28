@@ -61,6 +61,29 @@ async def acquire_last_owner_lock(session, workspace_id: UUID) -> None:
     )
 
 
+async def _lock_person(
+    session, *, subject: str | None, user_id: UUID | None, nowait: bool = False
+):
+    """The person's ``user_account`` row, locked FOR UPDATE; None when there is none.
+
+    Every removal takes this lock first, so it serializes with sign-in
+    provisioning (FOR NO KEY UPDATE) and with invitation accept (FOR UPDATE).
+    ``nowait`` is for the one look made while invitation rows are already held
+    (see remove_person): it must never wait there, or it could close a cycle
+    with an accept that holds the person's row and wants one of those invitations.
+    """
+    return (
+        await session.execute(
+            text(
+                "SELECT id, uc_uid FROM public.user_account WHERE "
+                + ("id = :person" if user_id is not None else "uc_uid = :person")
+                + (" FOR UPDATE NOWAIT" if nowait else " FOR UPDATE")
+            ),
+            {"person": user_id if user_id is not None else subject},
+        )
+    ).first()
+
+
 async def remove_person(
     workspace_id: UUID,
     *,
@@ -90,7 +113,14 @@ async def remove_person(
     cancelled; without it nothing local can be done. That is the accepted
     limit — Ops-Center is the authority for such a subject, and the entitlement
     answer at sign-in is the gate there (no account means no seat to revoke,
-    and a later sign-in seats nothing unless Ops-Center says so).
+    and a later sign-in seats nothing unless Ops-Center says so). Ops-Center
+    should therefore always send the email.
+
+    The email in the body is also honoured for a subject WITH an account: the
+    invitations to it are cancelled in addition to those to the account's own
+    email (an account may have no email on file, or another one). What
+    actually keeps an invitation issued before the removal from restarting the
+    membership is the time fence in ``accept_invitation``, not this cancel.
 
     Lock order (AOREM-R2-4, the one order shared with invitation accept in
     app/api/members.py): (1) the workspace advisory lock (seed 218) where this
@@ -98,9 +128,15 @@ async def remove_person(
     (3) the ``workspace_membership`` row FOR UPDATE, (4) the
     ``workspace_invitation`` rows (locked and revoked unconditionally).
     Accept takes (2), (3), (4) in the same order, so the two never deadlock.
+    The moment of removal (``revoked_at``) is stamped by the statement that
+    runs AFTER (3) is held, never before a lock wait: a statement that waits
+    for a row lock does not re-evaluate ``clock_timestamp()`` when the holder
+    only locked the row, so a stamp taken in the UPDATE that waits would be
+    older than an invitation created during the wait.
     """
     if actor is not None:
         require_role(actor, "admin")
+    named_email = (email or "").strip().lower() or None
     async with SessionLocal() as session, session.begin():
         if not (
             await session.execute(
@@ -119,16 +155,7 @@ async def remove_person(
             # control-plane removals (actor is None) pay the uncontended lock
             # or none at all.
             await acquire_last_owner_lock(session, workspace_id)
-        person = (
-            await session.execute(
-                text(
-                    "SELECT id, uc_uid FROM public.user_account WHERE "
-                    + ("id = :person" if user_id is not None else "uc_uid = :person")
-                    + " FOR UPDATE"
-                ),
-                {"person": user_id if user_id is not None else subject},
-            )
-        ).first()
+        person = await _lock_person(session, subject=subject, user_id=user_id)
         if person is None:
             if actor is not None:
                 raise HTTPException(404, "No such member")
@@ -137,7 +164,7 @@ async def remove_person(
             # invitations, and only when the caller named the email. Both
             # sides lower-case: invitation rows are written lower-cased, but
             # a legacy or hand-seeded mixed-case row must still match.
-            if email:
+            if named_email:
                 await session.execute(
                     text("SELECT set_config('app.current_workspace', :wid, true)"),
                     {"wid": str(workspace_id)},
@@ -147,10 +174,10 @@ async def remove_person(
                         text("""
                     UPDATE public.workspace_invitation SET cancelled_at = clock_timestamp()
                     WHERE workspace_id = :wid AND accepted_at IS NULL AND cancelled_at IS NULL
-                      AND lower(email) = lower(:email)
+                      AND lower(email) = :email
                     RETURNING id
                 """),
-                        {"wid": workspace_id, "email": email},
+                        {"wid": workspace_id, "email": named_email},
                     )
                 ).all()
                 for invitation in orphaned:
@@ -165,11 +192,24 @@ async def remove_person(
                         {
                             "wid": workspace_id,
                             "actor": "ops-center",
-                            "email": email.strip().lower(),
+                            "email": named_email,
                             "invitation": invitation.id,
                         },
                     )
-            return {"revoked_pat_count": 0, "static_service_token_count": 0}
+                # The UPDATE above may have waited for an invitation accept that
+                # was creating this very person's account: it finds nothing left
+                # to cancel (the invitation is accepted now), and the person
+                # exists. Look again, as a new statement that sees what committed,
+                # and remove them through the normal path below instead of
+                # answering 204 for a member who is in. NOWAIT: this look is made
+                # holding the invitation rows just cancelled, the reverse of the
+                # order above, so it may not wait; a person row that is busy then
+                # fails the call (retry) instead of risking a deadlock.
+                person = await _lock_person(
+                    session, subject=subject, user_id=user_id, nowait=True
+                )
+            if person is None:
+                return {"revoked_pat_count": 0, "static_service_token_count": 0}
         params = {"wid": workspace_id, "uid": person.id}
         member = (
             await session.execute(
@@ -282,17 +322,22 @@ async def remove_person(
         )
         # Invitation emails are lower-cased on write, but compare lower on BOTH
         # sides so a legacy or hand-seeded mixed-case invitation row is still
-        # matched (AOREM-3). A person with no email on file has nothing to match;
-        # acceptance needs a verified email anyway.
+        # matched (AOREM-3). The addresses are the account's own and the one
+        # the caller named in the DELETE body, if any; a person with neither has
+        # nothing to match here and is protected by the time fence at accept.
         cancelled = (
             await session.execute(
                 text("""
             UPDATE public.workspace_invitation SET cancelled_at = clock_timestamp()
             WHERE workspace_id = :wid AND accepted_at IS NULL AND cancelled_at IS NULL
-              AND lower(email) = (SELECT lower(email) FROM public.user_account WHERE id = :uid)
+              AND lower(email) IN (
+                    SELECT lower(email) FROM public.user_account WHERE id = :uid
+                    UNION
+                    SELECT CAST(:named AS text)
+                  )
             RETURNING id
         """),
-                params,
+                {**params, "named": named_email},
             )
         ).all()
         # Elevated invitations this person created lose their authority too.

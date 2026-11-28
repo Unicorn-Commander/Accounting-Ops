@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -605,8 +606,8 @@ async def test_paused_stays_paused_and_revoked_stays_revoked(pg):
         EntitlementResult("unavailable"),
         EntitlementResult("entitled", org_id=body["org_id"], org_role=""),
         # AOREM-1: even a fresh, fully entitled owner/admin answer at sign-in is
-        # not a way back. A removal is undone only by an accepted invitation or an
-        # owner's re-add, never by the entitled JIT path.
+        # not a way back. A removal is undone only by an invitation created after
+        # it and accepted, never by the entitled JIT path.
         EntitlementResult("entitled", org_id=body["org_id"], org_role="owner"),
         EntitlementResult("entitled", org_id=body["org_id"], org_role="admin"),
     ):
@@ -907,8 +908,8 @@ async def test_a_remembered_answer_saves_the_call_and_never_brings_anyone_back(p
     assert client.fetch.await_count == 2
     assert await _membership(pg, wid, uid) == ("owner", "revoked")
     # AOREM-1: not even a fresh "yes" brings the person back through sign-in, and
-    # the key that was revoked stays revoked. The ways back are an accepted
-    # invitation or an owner's re-add (covered by the AOREM-2 tests below).
+    # the key that was revoked stays revoked. The way back is an invitation created
+    # after the removal and accepted (covered by the AOREM-2 tests below).
     provisioning.forget_answers()
     client.fetch.return_value = _answering(body["org_id"], "owner")
     await sign_in()
@@ -1207,68 +1208,117 @@ async def _seed_invitation(pg, wid, email, role, created_by, minutes_offset=0):
     return token
 
 
-async def test_removal_dates_the_fence_and_accept_clears_it(pg):
-    # AOREM-R2-1: every write that revokes sets revoked_at from the DATABASE
-    # clock; the sanctioned restart clears it back to NULL.
+async def _owner_seated(pg, wid):
+    """An active owner: the inviter of every restart below (never a made-up creator, so
+    that a refusal is the fence under test and not "nobody of that name is in")."""
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="owner")
+    context = tenancy.WorkspaceContext(wid, "fixture", "owner", subject, None, None, False)
+    return uid, subject, context
+
+
+async def _revoked_at(pg, wid, uid):
+    return (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u",
+            w=wid,
+            u=uid,
+        )
+    ).scalar_one()
+
+
+async def _pending(pg, wid):
+    return (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+
+
+async def _blocked_on(pg, *fragments, timeout=10.0):
+    """Wait until a runtime-role backend is waiting for a LOCK inside a statement that
+    mentions one of ``fragments``: the proof that an overlap is really forced, with no
+    sleeping."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        waiting = (
+            await pg.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND usename = 'accounting_ops_app' AND wait_event_type = 'Lock' "
+                "AND query ILIKE ANY(CAST(:fragments AS text[]))",
+                fragments=[f"%{fragment}%" for fragment in fragments],
+            )
+        ).scalar_one()
+        if waiting:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"nothing waited for a lock in a statement mentioning {fragments!r}")
+
+
+def _pausing(pg, match, paused, release):
+    """Runtime sessions that stop, once, right after the first statement ``match`` accepts,
+    holding every lock taken so far, until ``release`` is set."""
+
+    class PausingSession(AsyncSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._stopped = False
+
+        async def execute(self, statement, *args, **kwargs):
+            result = await super().execute(statement, *args, **kwargs)
+            if not self._stopped and match(str(statement)):
+                self._stopped = True
+                paused.set()
+                await asyncio.wait_for(release.wait(), 30)
+            return result
+
+    return async_sessionmaker(pg.runtime, expire_on_commit=False, class_=PausingSession)
+
+
+async def test_removal_dates_the_fence_and_accept_clears_it(pg, monkeypatch):
+    # AOREM-R2-1: every write that revokes sets revoked_at from the DATABASE clock, a
+    # repeated removal moves it strictly FORWARD, and the sanctioned restart clears it.
     await pg.create()
     wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
     uid, subject = await pg.person()
     await pg.seat(wid, uid, role="viewer")
-    assert (
-        await pg.sql(
-            "SELECT revoked_at FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one() is None
-    await pg.remove(wid, subject)
-    row = (
-        await pg.sql(
-            "SELECT revoked_at, revoked_at <= clock_timestamp() AND "
-            "  revoked_at > now() - interval '5 minutes' "
-            "FROM public.workspace_membership WHERE workspace_id = :w AND user_id = :u",
-            w=wid, u=uid,
-        )
-    ).first()
-    assert row.revoked_at is not None and row[1] is True
-    # A repeated control-plane removal moves the moment FORWARD (database
-    # clock), so anything issued between the two removals stays dead.
-    later = (
-        await pg.sql(
-            "SELECT revoked_at FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one()
+    assert await _revoked_at(pg, wid, uid) is None
     assert (await pg.remove(wid, subject)).status_code == 204
-    moved = (
-        await pg.sql(
-            "SELECT revoked_at FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one()
-    assert moved >= later
+    first = await _revoked_at(pg, wid, uid)
+    clock = (await pg.sql("SELECT clock_timestamp()")).scalar_one()
+    assert first is not None and clock - timedelta(minutes=5) < first <= clock
+    assert (await pg.remove(wid, subject)).status_code == 204
+    second = await _revoked_at(pg, wid, uid)
+    assert second > first, "a repeated removal re-dates the fence"
+    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", owner_subject)
+    reply = await _accept_as(pg, monkeypatch, subject, fresh, "robin@example.com")
+    assert reply["status"] == "accepted"
+    assert await _membership(pg, wid, uid) == ("bookkeeper", "active")
+    assert await _revoked_at(pg, wid, uid) is None
 
 
 async def test_acceptance_of_pre_removal_invitation_is_refused_and_dead(pg, monkeypatch):
-    # AOREM-R2-2 (finding 2, codex-astra reproduction): a viewer whose account
-    # has NO profile email, a pending invitation, a removal, then accept with
-    # the verified email. The invitation was issued BEFORE the removal moment,
-    # so the conditional restart matches zero rows: refused (410), the person
-    # stays revoked, and the invitation is committed as cancelled (nothing
-    # that reads "has a pending invitation" counts it). An invitation created
-    # AFTER the removal restarts the membership with the invitation's role.
+    # AOREM-R2-2 (finding 2, codex-astra reproduction): a viewer whose account has NO
+    # profile email, a pending invitation, a removal, then accept with the verified
+    # email. The invitation was issued BEFORE the removal moment (by an owner who is
+    # still in, so the moment is the only thing that can refuse it): the conditional
+    # restart matches zero rows, the answer is 410, the person stays revoked and the
+    # invitation is committed as cancelled (nothing that reads "has a pending
+    # invitation" counts it). An invitation created AFTER the removal restarts the
+    # membership with the invitation's role.
     await pg.create()
     wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
     uid, subject = await pg.person()  # user_account.email stays NULL
     await pg.seat(wid, uid, role="viewer")
-    stale = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
+    stale = await _seed_invitation(pg, wid, "robin@example.com", "viewer", owner_subject)
     assert (await pg.remove(wid, subject)).status_code == 204
-    revoked_at = (
-        await pg.sql(
-            "SELECT revoked_at FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one()
-    assert revoked_at is not None
+    assert await _revoked_at(pg, wid, uid) is not None
+    assert await _pending(pg, wid) == 1, "no email on file: the removal could not cancel it"
 
     with pytest.raises(HTTPException) as exc:
         await _accept_as(pg, monkeypatch, subject, stale, "robin@example.com")
@@ -1282,78 +1332,122 @@ async def test_acceptance_of_pre_removal_invitation_is_refused_and_dead(pg, monk
         )
     ).first()
     assert row.cancelled_at is not None and row.accepted_at is None
-    pending = (
-        await pg.sql(
-            "SELECT count(*) FROM public.workspace_invitation "
-            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
-            w=wid,
-        )
-    ).scalar_one()
-    assert pending == 0
+    assert await _pending(pg, wid) == 0
 
-    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", "owner@example.com")
+    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", owner_subject)
     reply = await _accept_as(pg, monkeypatch, subject, fresh, "robin@example.com")
     assert reply["status"] == "accepted"
     assert await _membership(pg, wid, uid) == ("bookkeeper", "active")
-    assert (
-        await pg.sql(
-            "SELECT revoked_at FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one() is None
+    assert await _revoked_at(pg, wid, uid) is None
 
 
 async def test_revoked_row_without_a_moment_is_closed_to_acceptance(pg, monkeypatch):
-    # AOREM-R2-2: a revoked row with a NULL revoked_at (an old image wrote
-    # nulls; the migration backfill re-run is the repair) is CLOSED: not even
-    # an invitation created after the removal restarts it.
+    # AOREM-R2-2: a revoked row with a NULL revoked_at (an old image wrote nulls; the
+    # migration's UPDATE re-run is the repair) is CLOSED: not even an invitation
+    # created after the removal, by an owner who is in, restarts it.
     await pg.create()
     wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
     uid, subject = await pg.person()
     await pg.seat(wid, uid, role="viewer")
     assert (await pg.remove(wid, subject)).status_code == 204
     await pg.sql(
         "UPDATE public.workspace_membership SET revoked_at = NULL "
-        "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        "WHERE workspace_id = :w AND user_id = :u",
+        w=wid,
+        u=uid,
     )
-    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", "owner@example.com")
+    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", owner_subject)
     with pytest.raises(HTTPException) as exc:
         await _accept_as(pg, monkeypatch, subject, fresh, "robin@example.com")
     assert exc.value.status_code == 410
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
-    pending = (
+    assert await _pending(pg, wid) == 0, "the refused invitation is committed as cancelled"
+
+
+async def test_removal_stamps_after_the_lock_wait_so_an_invitation_made_during_it_is_dead(
+    pg, monkeypatch
+):
+    # AOREM-T8-1 (N1 of Customer-Ops #84 and Project-Ops #170, checked here): another
+    # request holds the member's row without changing it (an accept's creator check
+    # does exactly that). The removal waits for it. An owner who is in invites the
+    # person's address meanwhile. The removal moment must be taken AFTER the wait,
+    # when the lock is held: a statement that waited for a row lock does not
+    # re-evaluate clock_timestamp(), so a stamp taken in the UPDATE that waits is older
+    # than the invitation and the person walks back in. No email is on file, so the
+    # time is all there is to refuse the invitation.
+    from urllib.parse import parse_qs, urlparse
+
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, _, owner_context = await _owner_seated(pg, wid)
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer")
+    monkeypatch.setattr(members, "send_email", AsyncMock(return_value={"status": "manual"}))
+    async with pg.owner.connect() as holder:
+        await holder.execute(
+            text(
+                "SELECT 1 FROM public.workspace_membership "
+                "WHERE workspace_id = :w AND user_id = :u FOR SHARE"
+            ),
+            {"w": wid, "u": uid},
+        )
+        removal = asyncio.create_task(member_removal.remove_person(wid, subject=subject))
+        try:
+            await _blocked_on(pg, "workspace_membership")
+            created = await members.create_invitation(
+                wid,
+                members.InvitationCreate(
+                    email="robin@example.com", role="viewer", delivery_mode="manual_link"
+                ),
+                owner_context,
+            )
+        finally:
+            await holder.rollback()
+        await asyncio.wait_for(removal, 10)
+    stamped_later = (
         await pg.sql(
-            "SELECT count(*) FROM public.workspace_invitation "
-            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            "SELECT m.revoked_at > i.created_at FROM public.workspace_membership m, "
+            "public.workspace_invitation i WHERE m.workspace_id = :w AND m.user_id = :u "
+            "AND i.id = :i",
             w=wid,
+            u=uid,
+            i=created["id"],
         )
     ).scalar_one()
-    assert pending == 0, "the refused invitation is committed as cancelled"
+    assert stamped_later is True
+    token = parse_qs(urlparse(created["delivery"]["accept_url"]).query)["token"][0]
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, subject, token, "robin@example.com")
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
 
 async def test_removal_of_account_without_membership_leaves_revoked_trace(pg, monkeypatch):
-    # AOREM-R2-3 (finding 1): a control-plane removal of a subject WITH an
-    # account but NO membership row inserts a revoked row (lowest role, no
-    # entity scope, revoked_at set) in the same transaction, so a later
-    # entitled sign-in and an old invitation are both refused.
+    # AOREM-R2-3 (finding 1): a control-plane removal of a subject WITH an account but
+    # NO membership row inserts a revoked row (lowest role, no entity scope, revoked_at
+    # set) in the same transaction, so a later entitled sign-in and an old invitation
+    # are both refused. The account has no email on file and none is in the body: the
+    # removal cannot cancel the old invitation, the trace row's moment refuses it.
     await pg.create()
     wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
     uid, subject = await pg.person()
-    await pg.sql("UPDATE public.user_account SET email = 'robin@example.com' WHERE id = :u", u=uid)
-    old = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
+    old = await _seed_invitation(pg, wid, "robin@example.com", "viewer", owner_subject)
     assert (await pg.remove(wid, subject)).status_code == 204
     row = (
         await pg.sql(
             "SELECT role::text, status, revoked_at, entity_scope "
             "FROM public.workspace_membership WHERE workspace_id = :w AND user_id = :u",
-            w=wid, u=uid,
+            w=wid,
+            u=uid,
         )
     ).first()
     assert (row[0], row[1], row[3]) == ("viewer", "revoked", None)
     assert row[2] is not None
+    assert await _pending(pg, wid) == 1
 
-    # The trace row is a removal to the JIT path: an entitled owner answer
-    # seats nobody.
+    # The trace row is a removal to the JIT path: an entitled owner answer seats nobody.
     ctx = auth.AuthContext(subject, None, (), {}, may_autoprovision=True)
     client = SimpleNamespace(
         fetch=AsyncMock(
@@ -1365,118 +1459,172 @@ async def test_removal_of_account_without_membership_leaves_revoked_trace(pg, mo
     ).state == "not_entitled"
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
-    # And the pre-removal invitation is dead (fence refuses it).
+    # And the pre-removal invitation is dead: the moment refuses it, it was not cancelled.
     with pytest.raises(HTTPException) as exc:
         await _accept_as(pg, monkeypatch, subject, old, "robin@example.com")
     assert exc.value.status_code == 410
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+    assert await _pending(pg, wid) == 0
 
 
-async def test_delete_without_account_cancels_invitations_only_when_email_given(pg):
-    # AOREM-R2-3 (finding 1, no-account half): the DELETE accepts an OPTIONAL
-    # email; without it the answer is 204 and nothing local changes (Ops-Center
-    # is the authority for a subject with no account here). With it, pending
-    # invitations to that email are cancelled, compared lower-case on BOTH
-    # sides (Bob@Example.com row vs bob@example.com body).
+async def test_removal_meets_a_membership_row_another_writer_is_creating(pg):
+    # AOREM-R2-3 (N3 of Customer-Ops #84, translated): a removal that starts while
+    # another writer is creating the person's membership row (the legacy onboarding
+    # upsert takes no lock on the person) must not answer 204 for a member who is in. The
+    # writer's foreign key holds the person's row, so the removal waits there, then
+    # sees the committed row and revokes it. (If it ever got past that wait unseen, the
+    # trace INSERT would wait on the unique index and its ON CONFLICT would revoke the
+    # row; without that clause it would answer 500.)
     await pg.create()
     wid = pg.workspaces[-1]
-    token = await _seed_invitation(
-        pg, wid, "Bob@Example.com", "viewer", "owner@example.com"
-    )
-    assert (await pg.remove(wid, "nobody@example.com")).status_code == 204
-    pending = (
-        await pg.sql(
-            "SELECT count(*) FROM public.workspace_invitation "
-            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
-            w=wid,
+    uid, subject = await pg.person()
+    async with pg.owner.connect() as holder:
+        await holder.execute(
+            text(
+                "INSERT INTO public.workspace_membership (id, workspace_id, user_id, role) "
+                "VALUES (gen_random_uuid(), :w, :u, CAST('admin' AS workspace_role))"
+            ),
+            {"w": wid, "u": uid},
         )
-    ).scalar_one()
-    assert pending == 1, "no body must change nothing (the documented limit)"
+        removal = asyncio.create_task(member_removal.remove_person(wid, subject=subject))
+        try:
+            await _blocked_on(pg, "user_account", "workspace_membership")
+        finally:
+            await holder.commit()
+    await asyncio.wait_for(removal, 10)
+    assert await _membership(pg, wid, uid) == ("admin", "revoked")
+    assert await _revoked_at(pg, wid, uid) is not None
+
+
+async def test_delete_without_account_cancels_invitations_only_when_email_given(pg, monkeypatch):
+    # AOREM-R2-3 (finding 1, no-account half): the DELETE accepts an OPTIONAL email; without
+    # it the answer is 204 and nothing local changes (Ops-Center is the authority for a
+    # subject with no account here: the accepted limit). With it, pending invitations to
+    # that email are cancelled, compared lower-case on BOTH sides (Bob@Example.com row
+    # vs bob@example.com body), and the person who then arrives is refused.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
+    subject = f"nobody-{uuid4()}@example.com"
+    token = await _seed_invitation(pg, wid, "Bob@Example.com", "viewer", owner_subject)
+    assert (await pg.remove(wid, subject)).status_code == 204
+    assert await _pending(pg, wid) == 1, "no body must change nothing (the documented limit)"
+    assert (await pg.remove(wid, subject, body={"email": "bob@example.com"})).status_code == 204
+    assert await _pending(pg, wid) == 0
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, subject, token, "bob@example.com")
+    assert exc.value.status_code == 410
     assert (
-        await pg.remove(wid, "nobody@example.com", body={"email": "bob@example.com"})
-    ).status_code == 204
-    pending = (
-        await pg.sql(
-            "SELECT count(*) FROM public.workspace_invitation "
-            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
-            w=wid,
-        )
+        await pg.sql("SELECT count(*) FROM public.user_account WHERE uc_uid = :s", s=subject)
+    ).scalar_one() == 0, "a refused link creates no account"
+
+
+async def test_delete_email_in_the_body_also_cancels_for_a_known_account(pg):
+    # AOREM-T8-1: the account has no email on file, so the cancel by the account's own
+    # address matches nothing; the address the caller names does, case and spaces aside.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer")
+    await _seed_invitation(pg, wid, "robin@example.com", "viewer", owner_subject)
+    await _seed_invitation(pg, wid, "someone-else@example.com", "viewer", owner_subject)
+    reply = await pg.remove(wid, subject, body={"email": " Robin@Example.com "})
+    assert reply.status_code == 204
+    state = {
+        row.email: row.cancelled_at is not None
+        for row in (
+            await pg.sql(
+                "SELECT email, cancelled_at FROM public.workspace_invitation "
+                "WHERE workspace_id = :w",
+                w=wid,
+            )
+        ).all()
+    }
+    assert state == {"robin@example.com": True, "someone-else@example.com": False}
+
+
+async def test_removal_by_email_finds_the_account_an_accept_creates_while_it_waits(
+    pg, monkeypatch
+):
+    # AOREM-T8-1 (N3 of Customer-Ops #84, translated): a removal that names an email for a
+    # subject with no account yet meets the person's FIRST accept, which is creating the
+    # account and holds the invitation row. The cancel waits, finds the invitation
+    # accepted and nothing to cancel, and the account now exists: the removal must go on
+    # and remove the member, not answer 204 for someone who is in.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
+    subject = f"newcomer-{uuid4()}@example.com"
+    token = await _seed_invitation(pg, wid, "newcomer@example.com", "bookkeeper", owner_subject)
+    paused, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(
+        members,
+        "SessionLocal",
+        _pausing(
+            pg,
+            lambda sql: "UPDATE public.workspace_invitation" in sql
+            and "accepted_at = now()" in sql,
+            paused,
+            release,
+        ),
+    )
+    accept = asyncio.create_task(
+        _accept_as(pg, monkeypatch, subject, token, "newcomer@example.com")
+    )
+    await asyncio.wait_for(paused.wait(), 10)
+    removal = asyncio.create_task(
+        member_removal.remove_person(wid, subject=subject, email="newcomer@example.com")
+    )
+    try:
+        await _blocked_on(pg, "workspace_invitation")
+    finally:
+        release.set()
+    reply, _ = await asyncio.wait_for(asyncio.gather(accept, removal), 20)
+    assert reply["status"] == "accepted"
+    uid = (
+        await pg.sql("SELECT id FROM public.user_account WHERE uc_uid = :s", s=subject)
     ).scalar_one()
-    assert pending == 0
-    assert token  # the link exists; it is simply dead now
+    pg.users.append(uid)
+    assert await _membership(pg, wid, uid) == ("bookkeeper", "revoked")
 
 
 async def test_accept_and_removal_overlap_finishes_without_deadlock(pg, monkeypatch):
     # AOREM-R2-4 (finding 3): accept and removal take the SAME lock order
-    # (user_account, then membership, then invitation). The overlap is forced:
-    # the accept pauses right after its membership FOR UPDATE (holding the
-    # user_account + membership locks); the removal runs inside that window
-    # and blocks behind the accept instead of deadlocking (40P01). Both
-    # finish; the end state is removed-or-accepted-then-removed, never an
-    # active membership racing past the removal.
+    # (user_account, then membership, then invitation). The overlap is forced: the
+    # accept pauses right after its membership FOR UPDATE (holding the user_account +
+    # membership locks); the removal runs inside that window and blocks behind the
+    # accept instead of deadlocking (40P01). Both finish; the end state is
+    # accepted-then-removed, never an active membership racing past the removal.
     await pg.create()
     wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
     uid, subject = await pg.person()
     await pg.sql("UPDATE public.user_account SET email = 'robin@example.com' WHERE id = :u", u=uid)
     await pg.seat(wid, uid, role="viewer")
-    token = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
-    monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=auth.AuthContext(
-        subject, None, (), {"email": "robin@example.com", "email_verified": True}
-    )))
-    monkeypatch.setattr(members, "_token_email_verified", lambda claims: True)
-    from starlette.requests import Request
-
-    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fictional")]})
-
-    accept_paused = asyncio.Event()
-    accept_release = asyncio.Event()
-
-    class PausedMembershipAccept(AsyncSession):
-        """Pauses right after the accept's membership FOR UPDATE read."""
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._held = False
-
-        async def execute(self, statement, *args, **kwargs):
-            sql = str(statement)
-            result = await super().execute(statement, *args, **kwargs)
-            if (
-                not self._held
-                and "public.workspace_membership" in sql
-                and "FOR UPDATE" in sql
-            ):
-                self._held = True
-                accept_paused.set()
-                await asyncio.wait_for(accept_release.wait(), 30)
-            return result
-
+    token = await _seed_invitation(pg, wid, "robin@example.com", "viewer", owner_subject)
+    paused, release = asyncio.Event(), asyncio.Event()
     monkeypatch.setattr(
-        members, "SessionLocal",
-        async_sessionmaker(pg.runtime, expire_on_commit=False, class_=PausedMembershipAccept),
+        members,
+        "SessionLocal",
+        _pausing(
+            pg,
+            lambda sql: "public.workspace_membership" in sql and "FOR UPDATE" in sql,
+            paused,
+            release,
+        ),
     )
-    accept_task = asyncio.create_task(members.accept_invitation(request=request, token=token))
-    await asyncio.wait_for(accept_paused.wait(), 30)
+    accept = asyncio.create_task(
+        _accept_as(pg, monkeypatch, subject, token, "robin@example.com")
+    )
+    await asyncio.wait_for(paused.wait(), 10)
     removal = asyncio.create_task(member_removal.remove_person(wid, subject=subject))
-    await asyncio.sleep(0.5)
+    await _blocked_on(pg, "user_account")
     assert not removal.done(), "the removal must block behind the accept's locks, not deadlock"
-    accept_release.set()
-    results = await asyncio.wait_for(
-        asyncio.gather(accept_task, removal, return_exceptions=True), 30
-    )
-    for r in results:
-        assert not isinstance(r, BaseException) or (
-            isinstance(r, HTTPException) and r.status_code in (404, 409, 410)
-        ), f"the overlap produced an unexpected outcome: {r!r}"
-    status = (
-        await pg.sql(
-            "SELECT status FROM public.workspace_membership "
-            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
-        )
-    ).scalar_one()
-    assert status == "revoked", (
-        "the removal ran after the accept committed; the person must not end active"
-    )
+    release.set()
+    reply, receipt = await asyncio.wait_for(asyncio.gather(accept, removal), 30)
+    assert reply["status"] == "accepted" and isinstance(receipt, dict)
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
 
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):
@@ -1647,10 +1795,10 @@ async def test_flag_off_invitation_restarts_revoked_row_with_invited_role_and_sc
         INSERT INTO public.workspace_invitation
             (id, workspace_id, email, role, entity_scope, token_hash, expires_at, created_by_uc_uid)
         VALUES (:id, :w, 'robin@example.com', CAST('bookkeeper' AS workspace_role),
-                CAST(:scope AS jsonb), :hash, now() + interval '1 day', 'owner@example.com')
+                CAST(:scope AS jsonb), :hash, now() + interval '1 day', :by)
         """,
         id=invitation, w=wid, scope=json.dumps(scope),
-        hash=hashlib.sha256(token.encode()).hexdigest(),
+        hash=hashlib.sha256(token.encode()).hexdigest(), by=owner_subject,
     )
     caller = auth.AuthContext(
         subject, None, (), {"email": "robin@example.com", "email_verified": True}
