@@ -1074,10 +1074,13 @@ async def test_signin_never_reseats_a_removed_member(pg, monkeypatch):
     assert (await tenancy._resolve_membership(subject, other))[0] == "viewer"
 
 
-async def test_admin_readd_through_members_api_restarts_removed_membership(pg, monkeypatch):
-    # AOREM-2(b): the members API's sanctioned re-add is an owner's invitation
-    # created AFTER the removal and accepted. (There is no direct re-add route;
-    # PATCH on a revoked row is a 404, see test_update_member_rejects_inactive_targets.)
+async def test_new_invitation_after_removal_restarts_removed_membership(pg, monkeypatch):
+    # AOREM-R2-5 rename: this is what it does — an owner's invitation created
+    # AFTER the removal and accepted restarts the membership. The app has NO
+    # direct re-add route (PATCH on a revoked row is a 404, see
+    # test_update_member_rejects_inactive_targets) and NO member suspend/
+    # resume, and this batch does not add either (AOREM-2(b) and AOREM-4 do
+    # not apply to Accounting-Ops).
     from urllib.parse import parse_qs, urlparse
 
     await pg.create()
