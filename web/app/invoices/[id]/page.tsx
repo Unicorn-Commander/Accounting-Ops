@@ -32,7 +32,11 @@ export default async function InvoiceDetailPage(props: {
   const inv: InvoiceDetail | null = await getInvoiceDetail(workspace.id, id);
   if (!inv) notFound();
 
-  const canWrite = ["owner", "admin", "accountant", "bookkeeper", "cpa"].includes(
+  // Accountant floor — mirrors app.tenancy._ROLE_RANK (accountant and above).
+  // Matches the require_role(workspace, "accountant") floor the backend
+  // enforces on the issue / payments / void routes. Bookkeepers (rank 2)
+  // may not act on invoices, so they are not in this list.
+  const canWrite = ["owner", "admin", "accountant", "cpa", "client_owner", "platform_admin"].includes(
     workspace.role
   );
   const pdfHref = `/api/workspaces/${workspace.id}/invoices/${inv.id}/pdf`;
@@ -206,7 +210,7 @@ export default async function InvoiceDetailPage(props: {
               )}
             </Card>
 
-            {canWrite && (
+            {canWrite ? (
               <InvoiceActions
                 workspaceId={workspace.id}
                 invoiceId={inv.id}
@@ -215,6 +219,13 @@ export default async function InvoiceDetailPage(props: {
                 currency={inv.currency}
                 hasPayments={inv.payments.length > 0}
               />
+            ) : (
+              <Card>
+                <p className="text-[11px] text-ink-tertiary">
+                  Invoicing actions (issue, payments, void) need an accountant
+                  or above.
+                </p>
+              </Card>
             )}
           </div>
         </div>
