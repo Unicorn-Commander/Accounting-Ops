@@ -1165,6 +1165,40 @@ async def test_removal_cancels_pending_invitations_case_insensitively(pg, monkey
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
 
+async def _accept_as(pg, monkeypatch, subject, token, email):
+    from starlette.requests import Request
+
+    caller = auth.AuthContext(
+        subject, None, (), {"email": email, "email_verified": True}
+    )
+    monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=caller))
+    monkeypatch.setattr(members, "_token_email_verified", lambda claims: True)
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fictional")]})
+    return await members.accept_invitation(request=request, token=token)
+
+
+async def _seed_invitation(pg, wid, email, role, created_by, minutes_offset=0):
+    token = "fictional-invitation-token-" + uuid4().hex
+    await pg.sql(
+        """
+        INSERT INTO public.workspace_invitation
+            (id, workspace_id, email, role, token_hash, expires_at, created_at,
+             created_by_uc_uid)
+        VALUES (:id, :w, :email, CAST(:role AS workspace_role), :hash,
+                now() + interval '1 day',
+                now() + (:minutes || ' minutes')::interval, :by)
+        """,
+        id=uuid4(),
+        w=wid,
+        email=email,
+        role=role,
+        hash=hashlib.sha256(token.encode()).hexdigest(),
+        minutes=str(minutes_offset),
+        by=created_by,
+    )
+    return token
+
+
 async def test_removal_dates_the_fence_and_accept_clears_it(pg):
     # AOREM-R2-1: every write that revokes sets revoked_at from the DATABASE
     # clock; the sanctioned restart clears it back to NULL.
@@ -1204,6 +1238,61 @@ async def test_removal_dates_the_fence_and_accept_clears_it(pg):
         )
     ).scalar_one()
     assert moved >= later
+
+
+async def test_acceptance_of_pre_removal_invitation_is_refused_and_dead(pg, monkeypatch):
+    # AOREM-R2-2 (finding 2, codex-astra reproduction): a viewer whose account
+    # has NO profile email, a pending invitation, a removal, then accept with
+    # the verified email. The invitation was issued BEFORE the removal moment,
+    # so the conditional restart matches zero rows: refused (410), the person
+    # stays revoked, and the invitation is committed as cancelled (nothing
+    # that reads "has a pending invitation" counts it). An invitation created
+    # AFTER the removal restarts the membership with the invitation's role.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()  # user_account.email stays NULL
+    await pg.seat(wid, uid, role="viewer")
+    stale = await _seed_invitation(pg, wid, "robin@example.com", "viewer", "owner@example.com")
+    assert (await pg.remove(wid, subject)).status_code == 204
+    revoked_at = (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one()
+    assert revoked_at is not None
+
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, subject, stale, "robin@example.com")
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+    row = (
+        await pg.sql(
+            "SELECT cancelled_at, accepted_at FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND lower(email) = 'robin@example.com'",
+            w=wid,
+        )
+    ).first()
+    assert row.cancelled_at is not None and row.accepted_at is None
+    pending = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+    assert pending == 0
+
+    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", "owner@example.com")
+    reply = await _accept_as(pg, monkeypatch, subject, fresh, "robin@example.com")
+    assert reply["status"] == "accepted"
+    assert await _membership(pg, wid, uid) == ("bookkeeper", "active")
+    assert (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one() is None
 
 
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):

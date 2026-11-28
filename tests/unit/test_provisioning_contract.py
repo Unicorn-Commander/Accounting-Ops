@@ -251,12 +251,12 @@ async def test_invitation_flag_off_restarts_revoked_membership(monkeypatch):
             sql = str(statement).strip()
             if sql.startswith("SELECT"):
                 return SimpleNamespace(first=lambda: next(rows))
-            # The accept UPDATE carries rowcount (AO-RACE-1) but this fake
-            # records writes and returns nothing, so answer with a result.
-            if "UPDATE public.workspace_invitation" in sql:
-                writes.append((sql, params))
-                return SimpleNamespace(rowcount=1)
+            # The accept UPDATE and the conditional revoked-restart UPDATE both
+            # carry rowcount (AO-RACE-1, AOREM-R2-2); this fake records writes
+            # and answers every UPDATE with one matched row.
             writes.append((sql, params))
+            if sql.startswith("UPDATE"):
+                return SimpleNamespace(rowcount=1)
 
     caller = AuthContext("robin@example.com", None, (), {"email_verified": True})
     monkeypatch.setattr(auth, "authenticate_token", AsyncMock(return_value=caller))

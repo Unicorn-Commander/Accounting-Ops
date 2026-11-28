@@ -823,6 +823,11 @@ async def accept_invitation(
         except HTTPException:
             auth_ctx = None  # fall through to unauth path
 
+    # A stale invitation must be COMMITTED as cancelled before the refusal
+    # (the removal stays revoked, the link dies, then the caller is refused),
+    # so the refusal is raised after the transaction block, not inside it.
+    refuse: HTTPException | None = None
+
     async with SessionLocal() as session:
         async with session.begin():
             # AO-RLS-1: the caller has no workspace yet; the token is the key.
@@ -996,32 +1001,79 @@ async def accept_invitation(
 
             invite_rank = _ROLE_RANK.get(inv.role, -1)
             if existing_row is not None and existing_row.status == "revoked":
-                # Removal leaves a revoked row instead of deleting it.
-                # An accepted invitation is an owner's own
-                # decision to let the person in again: the membership starts over
-                # with exactly what the invitation says, as a new one would. For
-                # the audit row below, a removed membership ranks under every role.
+                # Removal leaves a revoked row instead of deleting it, and the
+                # row carries the moment it was revoked (revoked_at, database
+                # clock). THE FENCE (AOREM-R2-2): only an invitation created
+                # AFTER that moment — issued by the owner knowing the removal —
+                # may restart the membership, in one conditional UPDATE, never
+                # a read-then-write. A revoked row with no revoked_at is CLOSED
+                # (an old image wrote nulls; the migration backfill re-run is
+                # the repair). Nothing here consults user_account.email: the
+                # fence is the time, not the address.
                 existing_rank = -1
-                await session.execute(
+                restarted = await session.execute(
                     text(
                         """
-                        UPDATE public.workspace_membership
+                        UPDATE public.workspace_membership m
                            SET role = CAST(:role AS workspace_role),
                                entity_scope = CAST(:scope AS jsonb),
                                status = 'active',
+                               revoked_at = NULL,
                                invited_by_uc_uid = :inv_by
-                         WHERE workspace_id = :wid AND user_id = :uid
-                           AND status = 'revoked'
+                          FROM public.workspace_invitation i
+                         WHERE m.workspace_id = :wid AND m.user_id = :uid
+                           AND i.id = :iid
+                           AND m.status = 'revoked'
+                           AND m.revoked_at IS NOT NULL
+                           AND i.created_at > m.revoked_at
                         """
                     ),
                     {
                         "wid": str(inv.workspace_id),
                         "uid": str(user_id),
+                        "iid": inv.id,
                         "role": inv.role,
                         "scope": json.dumps(inv.entity_scope) if inv.entity_scope is not None else None,
                         "inv_by": "invitation",
                     },
                 )
+                if restarted.rowcount == 0:
+                    # Issued before the removal (or the row carries no moment):
+                    # a dead invitation. Commit the cancellation, then refuse —
+                    # nothing that reads "has a pending invitation" counts it.
+                    await session.execute(
+                        text(
+                            """
+                            UPDATE public.workspace_invitation
+                               SET cancelled_at = clock_timestamp()
+                             WHERE id = :id
+                               AND workspace_id = :wid
+                               AND accepted_at IS NULL
+                               AND cancelled_at IS NULL
+                            """
+                        ),
+                        {"id": inv.id, "wid": str(inv.workspace_id)},
+                    )
+                    await _write_membership_audit(
+                        session,
+                        workspace=WorkspaceContext(
+                            workspace_id=inv.workspace_id,
+                            workspace_slug=inv.workspace_slug,
+                            role=inv.role,
+                            user_uc_uid=auth_ctx.uc_uid,
+                            agent_id=getattr(auth_ctx, "agent_id", None),
+                            entity_scope=None,
+                            hipaa_protected=False,
+                        ),
+                        action="invitation_cancel",
+                        target_user_id=user_id,
+                        invited_email=inv.email,
+                        invitation_id=inv.id,
+                    )
+                    refuse = HTTPException(
+                        status_code=410,
+                        detail="invitation issued before the removal",
+                    )
             elif existing_row is None:
                 # Brand-new membership.
                 await session.execute(
@@ -1067,56 +1119,63 @@ async def accept_invitation(
                     )
                 # Else: no-op — accepting an equal-or-lower-rank invite while
                 # already a higher-rank member just marks the invite accepted.
-            # AO-RACE-1: the guards make the accept atomic with any cancel that
-            # commits after the check above; 0 rows means the invitation was
-            # cancelled (or already accepted) meanwhile.
-            accept_res = await session.execute(
-                text(
-                    """
-                    UPDATE public.workspace_invitation
-                       SET accepted_at = now(),
-                           accepted_by_user_id = :uid
-                     WHERE id = :id
-                       AND workspace_id = :wid
-                       AND cancelled_at IS NULL
-                       AND accepted_at IS NULL
-                    """
-                ),
-                {"id": inv.id, "wid": str(inv.workspace_id), "uid": str(user_id)},
-            )
-            if accept_res.rowcount == 0:
-                raise HTTPException(status_code=410, detail="invitation already resolved")
-            accept_workspace = WorkspaceContext(
-                workspace_id=inv.workspace_id,
-                workspace_slug=inv.workspace_slug,
-                role=inv.role,
-                user_uc_uid=auth_ctx.uc_uid,
-                agent_id=getattr(auth_ctx, "agent_id", None),
-                entity_scope=None,
-                hipaa_protected=False,
-            )
-            await _write_membership_audit(
-                session,
-                workspace=accept_workspace,
-                action="invitation_accept",
-                target_user_id=user_id,
-                invited_email=inv.email,
-                old_role=existing_row.role if existing_row is not None else None,
-                new_role=(
-                    inv.role
-                    if existing_row is None or invite_rank > existing_rank
-                    else existing_row.role
-                ),
-                old_entity_scope=(
-                    existing_row.entity_scope if existing_row is not None else None
-                ),
-                new_entity_scope=(
-                    inv.entity_scope
-                    if existing_row is None or invite_rank > existing_rank
-                    else existing_row.entity_scope
-                ),
-                invitation_id=inv.id,
-            )
+            if refuse is None:
+                # AO-RACE-1: the guards make the accept atomic with any cancel
+                # that commits after the check above; 0 rows means the
+                # invitation was cancelled (or already accepted) meanwhile.
+                accept_res = await session.execute(
+                    text(
+                        """
+                        UPDATE public.workspace_invitation
+                           SET accepted_at = now(),
+                               accepted_by_user_id = :uid
+                         WHERE id = :id
+                           AND workspace_id = :wid
+                           AND cancelled_at IS NULL
+                           AND accepted_at IS NULL
+                        """
+                    ),
+                    {"id": inv.id, "wid": str(inv.workspace_id), "uid": str(user_id)},
+                )
+                if accept_res.rowcount == 0:
+                    raise HTTPException(
+                        status_code=410, detail="invitation already resolved"
+                    )
+                accept_workspace = WorkspaceContext(
+                    workspace_id=inv.workspace_id,
+                    workspace_slug=inv.workspace_slug,
+                    role=inv.role,
+                    user_uc_uid=auth_ctx.uc_uid,
+                    agent_id=getattr(auth_ctx, "agent_id", None),
+                    entity_scope=None,
+                    hipaa_protected=False,
+                )
+                await _write_membership_audit(
+                    session,
+                    workspace=accept_workspace,
+                    action="invitation_accept",
+                    target_user_id=user_id,
+                    invited_email=inv.email,
+                    old_role=existing_row.role if existing_row is not None else None,
+                    new_role=(
+                        inv.role
+                        if existing_row is None or invite_rank > existing_rank
+                        else existing_row.role
+                    ),
+                    old_entity_scope=(
+                        existing_row.entity_scope if existing_row is not None else None
+                    ),
+                    new_entity_scope=(
+                        inv.entity_scope
+                        if existing_row is None or invite_rank > existing_rank
+                        else existing_row.entity_scope
+                    ),
+                    invitation_id=inv.id,
+                )
+
+    if refuse is not None:
+        # The cancellation above is committed; the refusal follows.
+        raise refuse
 
     return {
         "status": "accepted",
