@@ -1681,6 +1681,68 @@ async def test_accept_and_removal_overlap_finishes_without_deadlock(pg, monkeypa
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
 
 
+async def test_accept_blocks_behind_a_removal_in_progress_and_is_refused_after_it(
+    pg, monkeypatch
+):
+    # AOREM-R2-4, the other order of the same overlap: the removal holds the person's
+    # row; the accept waits for it (no 40P01, no 500), then meets the committed removal
+    # and is refused by the moment. No email is on file, so the removal cancelled nothing.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    _, owner_subject, _ = await _owner_seated(pg, wid)
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer")
+    token = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", owner_subject)
+    paused, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(
+        member_removal,
+        "SessionLocal",
+        _pausing(
+            pg,
+            lambda sql: sql.startswith("SELECT id, uc_uid FROM public.user_account"),
+            paused,
+            release,
+        ),
+    )
+    removal = asyncio.create_task(member_removal.remove_person(wid, subject=subject))
+    await asyncio.wait_for(paused.wait(), 10)
+    accept = asyncio.create_task(
+        _accept_as(pg, monkeypatch, subject, token, "robin@example.com")
+    )
+    try:
+        await _blocked_on(pg, "user_account")
+        assert not accept.done()
+    finally:
+        release.set()
+    receipt, outcome = await asyncio.wait_for(
+        asyncio.gather(removal, accept, return_exceptions=True), 30
+    )
+    assert isinstance(receipt, dict), receipt
+    assert isinstance(outcome, HTTPException) and outcome.status_code == 410, outcome
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+    assert await _pending(pg, wid) == 0
+
+
+async def test_the_signin_upsert_itself_never_touches_a_revoked_row(pg, monkeypatch):
+    # AOREM-1, the SQL half: the read before the write is what normally stops a sign-in
+    # from re-seating a removed person; if that read saw nothing (here it is made to), the
+    # upsert's own WHERE still has to leave the revoked row alone.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer", status="revoked")
+
+    async def sees_no_row(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(provisioning, "_seat", sees_no_row)
+    client = SimpleNamespace(fetch=AsyncMock(return_value=_answering(str(wid), "owner")))
+    await onboarding.ensure_entitled_workspace(
+        _signed_in(subject), "fixture", entitlement_client=client
+    )
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+
+
 async def test_migration_0024_backfills_revoked_rows_and_rolls_back(pg):
     # AOREM-R2-1: the migration's own functions, run on the real database in a
     # transaction that is rolled back: downgrade drops the column, upgrade adds it and
