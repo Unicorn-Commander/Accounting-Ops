@@ -1303,6 +1303,34 @@ async def test_acceptance_of_pre_removal_invitation_is_refused_and_dead(pg, monk
     ).scalar_one() is None
 
 
+async def test_revoked_row_without_a_moment_is_closed_to_acceptance(pg, monkeypatch):
+    # AOREM-R2-2: a revoked row with a NULL revoked_at (an old image wrote
+    # nulls; the migration backfill re-run is the repair) is CLOSED: not even
+    # an invitation created after the removal restarts it.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer")
+    assert (await pg.remove(wid, subject)).status_code == 204
+    await pg.sql(
+        "UPDATE public.workspace_membership SET revoked_at = NULL "
+        "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+    )
+    fresh = await _seed_invitation(pg, wid, "robin@example.com", "bookkeeper", "owner@example.com")
+    with pytest.raises(HTTPException) as exc:
+        await _accept_as(pg, monkeypatch, subject, fresh, "robin@example.com")
+    assert exc.value.status_code == 410
+    assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+    pending = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE workspace_id = :w AND cancelled_at IS NULL AND accepted_at IS NULL",
+            w=wid,
+        )
+    ).scalar_one()
+    assert pending == 0, "the refused invitation is committed as cancelled"
+
+
 async def test_removal_of_account_without_membership_leaves_revoked_trace(pg, monkeypatch):
     # AOREM-R2-3 (finding 1): a control-plane removal of a subject WITH an
     # account but NO membership row inserts a revoked row (lowest role, no
