@@ -10,6 +10,7 @@ import {
   statusTone,
   type InvoiceDetail
 } from "@/lib/invoices";
+import { LinkCopyCard } from "./link-copy-card";
 import { shortDate } from "@/lib/transactions";
 import { InvoiceActions } from "./invoice-actions";
 
@@ -175,8 +176,14 @@ export default async function InvoiceDetailPage(props: {
             </Card>
           </div>
 
-          {/* Side rail: meta + actions */}
+          {/* Side rail: links + meta + actions */}
           <div className="space-y-4">
+            {(inv.public_url || inv.hosted_pay_url) && (
+              <LinkCopyCard
+                publicUrl={inv.public_url}
+                hostedPayUrl={inv.hosted_pay_url}
+              />
+            )}
             <Card>
               <dl className="space-y-2 text-xs">
                 <Meta label="Issue date" value={shortDate(inv.issue_date)} />
@@ -218,6 +225,7 @@ export default async function InvoiceDetailPage(props: {
                 balanceDue={inv.balance_due}
                 currency={inv.currency}
                 hasPayments={inv.payments.length > 0}
+                role={workspace.role}
               />
             ) : (
               <Card>
