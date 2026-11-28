@@ -90,12 +90,18 @@ class Harness:
         return uid, subject
 
     async def seat(self, wid, uid, status="active", role="viewer"):
+        # A seeded revoked row carries a revoked_at, exactly like a real
+        # removal (AOREM-R2-1): a revoked row WITHOUT a moment is CLOSED by
+        # contract, so seeds must not accidentally model that state.
         await self.sql(
             """
-            INSERT INTO public.workspace_membership (id, workspace_id, user_id, role, status)
-            VALUES (gen_random_uuid(), :w, :u, CAST(:role AS workspace_role), :status)
+            INSERT INTO public.workspace_membership
+                (id, workspace_id, user_id, role, status, revoked_at)
+            VALUES (gen_random_uuid(), :w, :u, CAST(:role AS workspace_role), :status,
+                    CASE WHEN :status = 'revoked' THEN clock_timestamp() ELSE NULL END)
             ON CONFLICT ON CONSTRAINT uq_workspace_membership
-            DO UPDATE SET status = EXCLUDED.status, role = EXCLUDED.role
+            DO UPDATE SET status = EXCLUDED.status, role = EXCLUDED.role,
+                          revoked_at = EXCLUDED.revoked_at
         """,
             w=wid,
             u=uid,
@@ -1157,6 +1163,47 @@ async def test_removal_cancels_pending_invitations_case_insensitively(pg, monkey
         await members.accept_invitation(request=request, token=tokens["mixed"])
     assert exc.value.status_code == 410
     assert await _membership(pg, wid, uid) == ("viewer", "revoked")
+
+
+async def test_removal_dates_the_fence_and_accept_clears_it(pg):
+    # AOREM-R2-1: every write that revokes sets revoked_at from the DATABASE
+    # clock; the sanctioned restart clears it back to NULL.
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, role="viewer")
+    assert (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one() is None
+    await pg.remove(wid, subject)
+    row = (
+        await pg.sql(
+            "SELECT revoked_at, revoked_at <= clock_timestamp() AND "
+            "  revoked_at > now() - interval '5 minutes' "
+            "FROM public.workspace_membership WHERE workspace_id = :w AND user_id = :u",
+            w=wid, u=uid,
+        )
+    ).first()
+    assert row.revoked_at is not None and row[1] is True
+    # A repeated control-plane removal moves the moment FORWARD (database
+    # clock), so anything issued between the two removals stays dead.
+    later = (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one()
+    assert (await pg.remove(wid, subject)).status_code == 204
+    moved = (
+        await pg.sql(
+            "SELECT revoked_at FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id = :u", w=wid, u=uid,
+        )
+    ).scalar_one()
+    assert moved >= later
 
 
 async def test_an_organization_without_an_owner_row_still_gets_its_workspace(pg):

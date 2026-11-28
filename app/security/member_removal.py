@@ -146,12 +146,34 @@ async def remove_person(
                 ).scalar_one()
                 if owners <= 1:
                     raise HTTPException(400, "Cannot remove the last owner")
+        if member is None and actor is None:
+            # AOREM-R2-3 trace: an account with no membership row still gets a
+            # revoked row (lowest role, no entity scope) so a later sign-in JIT
+            # and old invitations meet a removal, not an empty slate. The
+            # person row is locked above, and JIT / accept take that same lock
+            # before writing a membership, so nothing can insert concurrently.
+            await session.execute(
+                text("""
+                INSERT INTO public.workspace_membership
+                    (id, workspace_id, user_id, role, status, revoked_at)
+                VALUES (gen_random_uuid(), :wid, :uid,
+                        CAST('viewer' AS workspace_role), 'revoked', clock_timestamp())
+                ON CONFLICT ON CONSTRAINT uq_workspace_membership
+                DO UPDATE SET status = 'revoked', revoked_at = clock_timestamp()
+            """),
+                params,
+            )
         # A tombstone uses existing UPDATE grants, preserves pause semantics and
         # remains excluded by the unmodified active-membership authorization.
+        # Every removal moves revoked_at FORWARD from the DATABASE clock — also
+        # for an already-revoked row (a repeated removal re-dates the fence, so
+        # an invitation created between the two removals stays dead). The row
+        # is locked above; the clock is clock_timestamp(), never the app clock.
         await session.execute(
             text("""
-            UPDATE public.workspace_membership SET status = 'revoked'
-            WHERE workspace_id = :wid AND user_id = :uid AND status != 'revoked'
+            UPDATE public.workspace_membership
+               SET status = 'revoked', revoked_at = clock_timestamp()
+            WHERE workspace_id = :wid AND user_id = :uid
         """),
             params,
         )

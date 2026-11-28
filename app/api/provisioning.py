@@ -427,7 +427,7 @@ async def ensure_jit_membership(auth, bearer, entitlement_client=None):
             INSERT INTO public.workspace_membership (id, workspace_id, user_id, role, status)
             VALUES (gen_random_uuid(), :wid, :uid, CAST(:role AS workspace_role), 'active')
             ON CONFLICT ON CONSTRAINT uq_workspace_membership DO UPDATE
-            SET role = EXCLUDED.role, status = 'active'
+            SET role = EXCLUDED.role, status = 'active', revoked_at = NULL
             WHERE workspace_membership.status != 'suspended'
               AND workspace_membership.status != 'revoked'
               AND (workspace_membership.status != 'active'
