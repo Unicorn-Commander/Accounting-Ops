@@ -17,6 +17,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+# R2-1: the customer document must round money exactly like the invoice
+# service, or a unit price of 1.005 prints $1.00 here while the backend says
+# $1.01. Import the service's own quantize helper (ROUND_HALF_UP); never copy
+# the rule, so the two can never drift again.
+from app.ar.invoicing import _q
+
 _log = logging.getLogger(__name__)
 
 _LOGO = Path(__file__).with_name("mu-special-projects-logo.png")
@@ -73,7 +79,7 @@ def _money(value: Any, currency: str = "USD") -> str:
         return _esc(value)
     sym = "$" if (currency or "USD").upper() == "USD" else f"{currency} "
     neg = n < 0
-    n = abs(n).quantize(Decimal("0.01"))
+    n = _q(abs(n))
     whole, cents = str(n).split(".")
     grouped = f"{int(whole):,}"
     return f"{'-' if neg else ''}{sym}{grouped}.{cents}"
