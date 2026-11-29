@@ -3,24 +3,45 @@
 import { useState } from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { Card } from "@/components/primitives";
+import type { InvoiceStatus } from "@/lib/invoices";
 
 type LinkCopyCardProps = {
   publicUrl: string | null;
   hostedPayUrl: string | null;
+  status: InvoiceStatus;
 };
+
+// AO-INV-10: the "link is shown once at issue" hint is only true for an
+// invoice that has not been settled or voided. On a paid or void invoice it
+// misleads the accountant, so it is gated to the still-actionable statuses.
+const SHOWN_ONCE_STATUSES: ReadonlySet<InvoiceStatus> = new Set([
+  "draft",
+  "sent",
+  "partial",
+  "overdue",
+]);
+
+/**
+ * AO-INV-10: whether the "public link is shown once at issue" hint applies.
+ * Exported as a pure function so the smoke test can exercise it without a
+ * React render: true for draft/sent/partial/overdue, false for paid/void.
+ */
+export function showsOnceHint(status: InvoiceStatus): boolean {
+  return SHOWN_ONCE_STATUSES.has(status);
+}
 
 /**
  * AO-INV-1: show the customer-facing links on an issued invoice.
  * The public /pay link (and the hosted Stripe pay link when it exists) with a
  * Copy button so the accountant can hand the customer the link.
  *
-  * AO-INV-10 (R2): the database stores only a hash of the token, so a read can
-  * never carry the live link. The row renders only when the /issue or the
-  * /pay-link route's answer just gave it. For an issued, unpaid invoice the
-  * card instead says the link is shown once at issue; an admin (the role floor
-  * of the POST /pay-link route) gets the regenerate button in the Actions card.
-  */
-export function LinkCopyCard({ publicUrl, hostedPayUrl }: LinkCopyCardProps) {
+ * AO-INV-10 (R2): the database stores only a hash of the token, so a read can
+ * never carry the live link. The row renders only when the /issue or the
+ * /pay-link route's answer just gave it. For an issued, unpaid invoice the
+ * card instead says the link is shown once at issue; an admin (the role floor
+ * of the POST /pay-link route) gets the regenerate button in the Actions card.
+ */
+export function LinkCopyCard({ publicUrl, hostedPayUrl, status }: LinkCopyCardProps) {
   const [copied, setCopied] = useState<string | null>(null);
 
   async function copy(label: string, value: string) {
@@ -108,11 +129,11 @@ export function LinkCopyCard({ publicUrl, hostedPayUrl }: LinkCopyCardProps) {
       <div className="space-y-3">
         {publicUrl ? (
           <Row label="Public invoice" value={publicUrl} external />
-        ) : hostedPayUrl ? null : (
+        ) : hostedPayUrl ? null : showsOnceHint(status) ? (
           <p className="text-xs text-ink-tertiary">
             The public link is shown once, when the invoice is issued.
           </p>
-        )}
+        ) : null}
         {hostedPayUrl && (
           <Row label="Stripe pay" value={hostedPayUrl} external />
         )}
