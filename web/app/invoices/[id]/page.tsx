@@ -181,6 +181,7 @@ export default async function InvoiceDetailPage(props: {
             <LinkCopyCard
               publicUrl={null}
               hostedPayUrl={inv.hosted_pay_url}
+              status={inv.status}
             />
             <Card>
               <dl className="space-y-2 text-xs">
