@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { Ban, CheckCircle2, Loader2, Send } from "lucide-react";
+import { Ban, CheckCircle2, KeyRound, Loader2, Send } from "lucide-react";
 import { Card } from "@/components/primitives";
 import { cn } from "@/lib/cn";
 import { MoneyParseError, formatCents, parseDollars } from "@/lib/money";
@@ -41,6 +41,8 @@ export function InvoiceActions({
   const [voidReason, setVoidReason] = useState("");
   const [issuing, setIssuing] = useState(false);
   const [issueResult, setIssueResult] = useState<IssueResult | null>(null);
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenResult, setRegenResult] = useState<IssueResult | null>(null);
   const [copied, setCopied] = useState(false);
 
   const isClosed = status === "void" || status === "paid";
@@ -52,6 +54,16 @@ export function InvoiceActions({
   const canIssue = ["owner", "admin", "accountant", "cpa", "client_owner", "platform_admin"].includes(
     role
   );
+
+  // AO-INV-10 (R2): the existing POST /pay-link route floors at admin
+  // (app/api/invoices.py require_role(workspace, "admin")). The button is shown
+  // only to the roles that may call it, and only for an issued, unpaid
+  // invoice. Regenerating mints a fresh link and revokes the one sent before.
+  const canRegenerate = ["owner", "admin", "client_owner", "platform_admin"].includes(role);
+  const canMakePublicLink =
+    canRegenerate &&
+    (status === "sent" || status === "partial" || status === "overdue") &&
+    parseFloat(balanceDue) > 0;
 
   async function post(path: string, body: unknown) {
     const res = await fetch(
@@ -126,6 +138,27 @@ export function InvoiceActions({
         setError(e instanceof Error ? e.message : "Issue failed");
       } finally {
         setIssuing(false);
+      }
+    });
+  }
+
+  // AO-INV-10 (R2): the public link exists only in the answer of the /issue
+  // and of the existing /pay-link routes (the database stores only a token
+  // hash, so a read never carries it). This calls the existing route and
+  // shows the link it answers, with a warning that the old one stops working.
+  function regeneratePayLink() {
+    setError(null);
+    setRegenResult(null);
+    setRegenerating(true);
+    startTransition(async () => {
+      try {
+        const res = (await post("pay-link", {})) as IssueResult;
+        setRegenResult(res);
+        router.refresh();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Regenerating the link failed");
+      } finally {
+        setRegenerating(false);
       }
     });
   }
@@ -226,6 +259,72 @@ export function InvoiceActions({
 
           {/* AO-INV-3: the email state, from the route's own email_status. */}
           <p className="text-xs text-ink-secondary">{emailStatusCopy(issueResult.email_status)}</p>
+        </div>
+      )}
+
+      {/* AO-INV-10 (R2): the public link is never in a read. An admin (the
+          role floor of POST /pay-link) can mint a fresh one for an issued,
+          unpaid invoice; the answer shows it and the old link stops working. */}
+      {canMakePublicLink && !regenResult && (
+        <div className="mt-4 border-t border-subtle pt-4">
+          <button
+            onClick={regeneratePayLink}
+            disabled={pending}
+            className={cn(
+              "inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-default bg-surface px-3 py-2 text-sm font-medium text-ink-secondary hover:bg-elevated",
+              pending && "cursor-wait opacity-60"
+            )}
+          >
+            {regenerating ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : (
+              <KeyRound size={13} />
+            )}
+            Make a new public link
+          </button>
+          <p className="mt-2 text-xs text-ink-tertiary">
+            The old link stops working.
+          </p>
+        </div>
+      )}
+
+      {regenResult && (
+        <div className="mt-4 space-y-2 border-t border-subtle pt-4">
+          <p className="text-[10px] font-medium uppercase tracking-wider text-ink-tertiary">
+            New public link
+          </p>
+          {regenResult.public_url ? (
+            <div className="flex items-center gap-1.5">
+              <a
+                href={regenResult.public_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-secondary hover:text-ink-primary"
+                title={regenResult.public_url}
+              >
+                {regenResult.public_url}
+              </a>
+              <button
+                onClick={() => copyLink(regenResult.public_url as string)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-default bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-elevated"
+              >
+                {copied ? (
+                  <>
+                    <CheckCircle2 size={11} className="text-credit" /> Copied
+                  </>
+                ) : (
+                  "Copy"
+                )}
+              </button>
+            </div>
+          ) : (
+            <p className="text-xs text-ink-tertiary">
+              No public link was returned.
+            </p>
+          )}
+          <p className="text-xs text-ink-tertiary">
+            The old link stops working.
+          </p>
         </div>
       )}
 

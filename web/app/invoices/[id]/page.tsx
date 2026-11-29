@@ -178,12 +178,10 @@ export default async function InvoiceDetailPage(props: {
 
           {/* Side rail: links + meta + actions */}
           <div className="space-y-4">
-            {(inv.public_url || inv.hosted_pay_url) && (
-              <LinkCopyCard
-                publicUrl={inv.public_url}
-                hostedPayUrl={inv.hosted_pay_url}
-              />
-            )}
+            <LinkCopyCard
+              publicUrl={null}
+              hostedPayUrl={inv.hosted_pay_url}
+            />
             <Card>
               <dl className="space-y-2 text-xs">
                 <Meta label="Issue date" value={shortDate(inv.issue_date)} />
