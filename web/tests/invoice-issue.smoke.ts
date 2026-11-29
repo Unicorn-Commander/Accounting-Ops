@@ -18,8 +18,19 @@ assert(
 );
 assert(
   emailStatusCopy("skipped") ===
-    "Email-Ops not connected, send the PDF yourself.",
+    "No email draft was made. Copy the invoice link and send it yourself.",
   "skipped copy"
+);
+// R2-2: `skipped` covers several backend causes (Email-Ops not configured,
+// no customer email, no workspace id, HTTP/network failure). The copy must be
+// true for all of them and must not name a cause.
+assert(
+  !/not connected/i.test(emailStatusCopy("skipped")),
+  "skipped copy must not claim Email-Ops is not connected"
+);
+assert(
+  !/email-ops/i.test(emailStatusCopy("skipped")),
+  "skipped copy must not name Email-Ops as the cause"
 );
 assert(
   emailStatusCopy("error") ===
