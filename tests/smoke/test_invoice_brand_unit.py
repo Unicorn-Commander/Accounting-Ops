@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import time
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -388,6 +389,104 @@ async def test_invoice_email_is_always_staged_even_if_send_mode_is_requested(mon
     )
     assert result == "draft"
     assert captured["json"]["params"]["arguments"]["mode"] == "draft"
+
+
+def _email_env(monkeypatch) -> None:
+    monkeypatch.setenv("EMAIL_OPS_BASE_URL", "https://email-ops.test")
+    monkeypatch.setenv("EMAIL_OPS_TOKEN", "unit-token")
+    monkeypatch.setenv("EMAIL_OPS_WORKSPACE_ID", "workspace-1")
+
+
+def _email_view() -> dict[str, object]:
+    return {
+        "id": "invoice-1",
+        "invoice_number": "INV-2026-0001",
+        "customer_email": "ap@example.test",
+        "total": Decimal("10.00"),
+        "currency": "USD",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stage_invoice_email_refused_by_email_ops_is_error(monkeypatch):
+    """AO-INV-10b: a staging attempt Email-Ops REFUSES (HTTP >= 400) is
+    reported as 'error', not folded into 'skipped': the send answer really
+    says failed, and the issue route's copy says failed."""
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, *, json, headers):
+            class _Response:
+                status_code = 422
+
+            return _Response()
+
+    _email_env(monkeypatch)
+    monkeypatch.setattr("app.ar.invoice_brand.email_draft.httpx.AsyncClient", _Client)
+    result = await stage_invoice_email(_email_view())
+    assert result == "error"
+
+
+@pytest.mark.asyncio
+async def test_stage_invoice_email_transport_failure_is_error(monkeypatch):
+    """AO-INV-10b: a staging attempt that never reaches Email-Ops (a
+    transport error) is reported as 'error', not 'skipped': an attempt was
+    made and it failed, which is not 'no draft was made'."""
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, *, json, headers):
+            raise httpx.ConnectError("connection refused")
+
+    _email_env(monkeypatch)
+    monkeypatch.setattr("app.ar.invoice_brand.email_draft.httpx.AsyncClient", _Client)
+    result = await stage_invoice_email(_email_view())
+    assert result == "error"
+
+
+@pytest.mark.asyncio
+async def test_stage_invoice_email_skipped_only_without_an_attempt(monkeypatch):
+    """AO-INV-10b regression: 'skipped' is reserved for the no-attempt cases
+    (Email-Ops not configured, no customer email). Each skips BEFORE any
+    call, so no client is even constructed."""
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("no attempt may be made for a skip")
+
+        async def __aenter__(self):
+            raise AssertionError("no attempt may be made for a skip")
+
+        async def post(self, url, *, json, headers):
+            raise AssertionError("no attempt may be made for a skip")
+
+    monkeypatch.setattr("app.ar.invoice_brand.email_draft.httpx.AsyncClient", _Client)
+    # No Email-Ops configured at all: skip, no attempt.
+    monkeypatch.delenv("EMAIL_OPS_BASE_URL", raising=False)
+    monkeypatch.delenv("EMAIL_OPS_TOKEN", raising=False)
+    monkeypatch.setenv("EMAIL_OPS_WORKSPACE_ID", "workspace-1")
+    assert await stage_invoice_email(_email_view()) == "skipped"
+    # Configured but the customer has no email: skip, no attempt.
+    _email_env(monkeypatch)
+    no_email = _email_view()
+    no_email["customer_email"] = None
+    assert await stage_invoice_email(no_email) == "skipped"
 
 
 @pytest.mark.asyncio
