@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 import app.api.esign as mod
 
 
@@ -86,3 +88,38 @@ async def test_mark_signed_over_cap_is_413(monkeypatch) -> None:
     assert exc.status_code == 413
     # Nothing was handed to the store path.
     assert "signed_bytes" not in calls
+
+
+async def test_mark_signed_non_pdf_bytes_is_415(monkeypatch) -> None:
+    """AO-UP-1: the re-upload path must refuse bytes that are not a PDF
+    (no %PDF- header) with 415, the way documents/upload does (app/api/
+    documents.py:187). The old route stored ANY bytes under application/pdf:
+    a zip, a script, a double-extension payload — all landed in Garage as
+    application/pdf and would be handed to the client that downloads the
+    signed document."""
+    from fastapi import HTTPException
+
+    file = _FakeUpload(b"PK\x03\x04 a zip, not a pdf")
+
+    async def fake_record_signed(session: Any, **kw: Any) -> Any:
+        raise AssertionError(
+            "a non-PDF upload must be refused before the store path runs"
+        )
+
+    monkeypatch.setattr(mod, "record_signed", fake_record_signed)
+
+    max_bytes = 10 * 1024 * 1024
+    signed_bytes = await mod._read_capped(file, max_bytes)
+    with pytest.raises(HTTPException) as exc:
+        mod._validate_signed_pdf(signed_bytes)
+
+    assert exc.value.status_code == 415
+
+
+async def test_mark_signed_pdf_header_is_accepted(monkeypatch) -> None:
+    """A real PDF header passes the magic-byte check (the control: the 415
+    must not fire on a legitimate signed PDF)."""
+    signed_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
+    # No exception is the assertion: _validate_signed_pdf raises 415 only
+    # for bytes that do not start with %PDF-.
+    mod._validate_signed_pdf(signed_bytes)
