@@ -1007,11 +1007,23 @@ def generate_form_pdf(
         )
 
 
+def _zip_slug(entity_display_name: str) -> str:
+    """Slug an entity display name for use in a zip entry name (AO-UP-1b).
+
+    The display name is untrusted tenant text; it went straight into a zip
+    entry name before, so ``/`` (a zip path separator) or ``..`` (a traversal
+    token) in the name could rewrite where the entry lands when the archive
+    is extracted. Reduce it to ``[a-z0-9-]`` and never let it be empty.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", entity_display_name.lower()).strip("-")
+    return slug or "entity"
+
+
 def _build_package_zip(ctx: PrefillContext) -> bytes:
     """Bundle Form 1120, Schedule L, and Form 1125-E into a zip archive."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        slug = (ctx.entity_display_name or "entity").lower().replace(" ", "-")
+        slug = _zip_slug(ctx.entity_display_name)
         yr = ctx.tax_year
 
         # Form 1120
