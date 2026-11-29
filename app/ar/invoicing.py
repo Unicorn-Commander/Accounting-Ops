@@ -1306,43 +1306,6 @@ def _net_of_discount(
 
 
 # ---------------------------------------------------------------------------
-# public link on a read
-# ---------------------------------------------------------------------------
-
-
-async def live_public_token(
-    session: AsyncSession, *, workspace_id: str, invoice_id: str
-) -> str | None:
-    """Return the invoice's still-live /pay token, else None (a read only).
-
-    Selects through the workspace's own SELECT policy, so it can never see
-    another workspace's rows; the token value itself never exists in the
-    database (only its SHA-256, AO-TOK-2), so a read returning it is not a
-    stored secret. None when there is no live link: draft, paid or void
-    invoices have none, an expired or revoked link is dead, and a re-issue
-    already minted the replacement this call now finds.
-    """
-    row = (
-        await session.execute(
-            text(
-                """
-                SELECT t.token_hash AS token_hash
-                FROM public.invoice_pay_token t
-                WHERE t.workspace_id = :wid
-                  AND t.invoice_id = :iid
-                  AND t.revoked_at IS NULL
-                  AND t.expires_at > now()
-                ORDER BY t.created_at DESC
-                LIMIT 1
-                """
-            ),
-            {"wid": workspace_id, "iid": invoice_id},
-        )
-    ).mappings().first()
-    return row["token_hash"] if row else None
-
-
-# ---------------------------------------------------------------------------
 # get_invoice
 # ---------------------------------------------------------------------------
 
