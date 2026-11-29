@@ -15,7 +15,6 @@ const INTERNAL_BASE =
 export type InvoiceStatus =
   | "draft"
   | "sent"
-  | "viewed"
   | "partial"
   | "paid"
   | "overdue"
@@ -93,7 +92,6 @@ export type InvoiceDetail = {
   journal_entry_id: string | null;
   void_reason: string | null;
   hosted_pay_url: string | null;
-  public_url: string | null;
   pdf_url: string | null;
   lines: InvoiceLine[];
   payments: InvoicePayment[];
@@ -177,7 +175,6 @@ export function statusTone(
       return "credit";
     case "partial":
     case "sent":
-    case "viewed":
       return "pending";
     case "overdue":
       return "debit";

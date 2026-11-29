@@ -85,6 +85,33 @@ def _money(value: Any, currency: str = "USD") -> str:
     return f"{'-' if neg else ''}{sym}{grouped}.{cents}"
 
 
+def _unit_price(value: Any, currency: str = "USD") -> str:
+    """AO-INV-10c: a unit price with sub-cent precision prints WITH it.
+
+    The line amount stays quantized to cents (``_money``), so a price like
+    0.3333 must not print as 0.33 and break qty x unit == line. Prints up to
+    4 decimals, no trailing zeros beyond 2: 0.3333 stays, 1.50 prints 1.50,
+    1.0000 prints 1.00. Non-numbers print as-is, like ``_money``.
+    """
+    try:
+        n = Decimal(str(value if value is not None else "0"))
+    except Exception:
+        return _esc(value)
+    sym = "$" if (currency or "USD").upper() == "USD" else f"{currency} "
+    neg = n < 0
+    n = abs(n).quantize(Decimal("0.0001"))
+    text = f"{n:f}"
+    if "." in text:
+        whole, frac = text.split(".", 1)
+        text = whole + "." + frac.rstrip("0")
+        if "." not in text:
+            text += ".00"
+        elif len(text.split(".", 1)[1]) < 2:
+            text += "0" * (2 - len(text.split(".", 1)[1]))
+    grouped = f"{int(text.split('.', 1)[0]):,}" + ("." + text.split(".", 1)[1] if "." in text else "")
+    return f"{'-' if neg else ''}{sym}{grouped}"
+
+
 def _presentation(view: dict[str, Any]) -> dict[str, Any]:
     raw = view.get("presentation")
     if isinstance(raw, str) and raw.strip():
@@ -171,7 +198,7 @@ def render_invoice_html(view: dict[str, Any]) -> str:
             "<div class=\"row\">"
             f"<div><div class=\"t\">{_esc(desc)}</div>{extra}</div>"
             f"<div class=\"r\">{_esc(_qty(qty))}</div>"
-            f"<div class=\"r\">{_esc(_money(unit_price, currency) if unit_price is not None else '—')}</div>"
+            f"<div class=\"r\">{_esc(_unit_price(unit_price, currency) if unit_price is not None else '—')}</div>"
             f"<div class=\"r\"><b>{_esc(_money(amount, currency))}</b></div>"
             "</div>"
         )
