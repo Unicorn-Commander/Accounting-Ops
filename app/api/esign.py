@@ -91,6 +91,26 @@ async def _read_capped(file: UploadFile, max_bytes: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def _validate_signed_pdf(body: bytes) -> None:
+    """Refuse bytes that are not a PDF (no %PDF- header) with 415.
+
+    The old mark-signed path stored ANY bytes under application/pdf: a zip, a
+    script or a double-extension payload landed in the signed-document store
+    and would be handed back to the client that downloads the signed work
+    product. The documents upload path (app/api/documents.py:187) already
+    sniffs the leading bytes of an uploaded PDF; this is the same check for
+    the Manual download→sign→re-upload path (AO-UP-1).
+    """
+    if body[:5] != b"%PDF-":
+        raise HTTPException(
+            status_code=415,
+            detail=(
+                "The uploaded signed document is not a PDF. The signed_pdf "
+                "upload must be the PDF you signed."
+            ),
+        )
+
+
 _ESIGN_CHANNEL = "esign"
 _PREFIX = (
     "/api/workspaces/{workspace_id}/entities/{entity_id}"
@@ -313,6 +333,12 @@ async def mark_signed(
             )
         if not signed_bytes:
             signed_bytes = None
+        else:
+            # AO-UP-1: the old path stored ANY bytes as application/pdf. The
+            # documents upload path sniffs the leading bytes of an uploaded
+            # PDF (documents.py:105, :187); do the same here, with 415 on a
+            # mismatch.
+            _validate_signed_pdf(signed_bytes)
 
     async with workspace_session(SessionLocal, workspace.workspace_id) as session:
         try:
