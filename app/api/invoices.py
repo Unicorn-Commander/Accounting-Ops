@@ -53,6 +53,7 @@ from app.config import get_settings
 from app.ar.invoicing import (
     InvoiceError,
     hash_pay_token,
+    live_public_token,
     normalize_invoice_line_items,
     regenerate_pay_link,
 )
@@ -139,6 +140,33 @@ def _attach_pdf_url(view: dict[str, Any], workspace_id: UUID) -> dict[str, Any]:
     if token:
         base = get_settings().public_base_url.rstrip("/")
         out["public_url"] = f"{base}/pay/{token}"
+    return out
+
+
+async def _with_live_public_url(
+    session: Any, view: dict[str, Any], workspace_id: UUID
+) -> dict[str, Any]:
+    """AO-INV-10: a detail read carries the live public link when one exists.
+
+    A GET only reads (it never mints a token); the link is shown only for the
+    same window in which the customer's /pay page answers, i.e. a non-draft,
+    non-paid, non-void invoice with an unrevoked, unexpired pay token. The
+    value is computed from the row's hash, which is what a read of the token
+    table already returns under its workspace SELECT policy.
+    """
+    if view.get("status") in ("draft", "paid", "void"):
+        out = dict(view)
+        out.setdefault("public_url", None)
+        return out
+    token_hash = await live_public_token(
+        session, workspace_id=str(workspace_id), invoice_id=str(view.get("id"))
+    )
+    out = dict(view)
+    if token_hash:
+        base = get_settings().public_base_url.rstrip("/")
+        out["public_url"] = f"{base}/pay/{token_hash}"
+    else:
+        out.setdefault("public_url", None)
     return out
 
 
@@ -348,17 +376,18 @@ async def create_invoice(
 # ---------------------------------------------------------------------------
 
 
-async def _load_invoice_scoped(
-    workspace: WorkspaceContext, invoice_id: UUID
+async def _load_invoice_scoped_view(
+    workspace: WorkspaceContext, session: Any, invoice_id: UUID
 ) -> dict[str, Any]:
-    """Load an invoice view + enforce entity scope (404 if out-of-scope)."""
+    """Load an invoice view on an OPEN session + enforce entity scope (404 if
+    out-of-scope). The caller owns the session: the detail route reuses it for
+    the live pay-token read."""
     try:
-        async with workspace_session(SessionLocal, workspace.workspace_id) as session:
-            view = await get_invoice(
-                session,
-                workspace_id=str(workspace.workspace_id),
-                invoice_id=str(invoice_id),
-            )
+        view = await get_invoice(
+            session,
+            workspace_id=str(workspace.workspace_id),
+            invoice_id=str(invoice_id),
+        )
     except InvoiceError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     scope = assert_entity_in_scope(workspace, None)
@@ -367,15 +396,29 @@ async def _load_invoice_scoped(
     return view
 
 
+async def _load_invoice_scoped(
+    workspace: WorkspaceContext, invoice_id: UUID
+) -> dict[str, Any]:
+    """Load an invoice view + enforce entity scope (404 if out-of-scope)."""
+    async with workspace_session(SessionLocal, workspace.workspace_id) as session:
+        return await _load_invoice_scoped_view(workspace, session, invoice_id)
+
+
 @router.get("/api/workspaces/{workspace_id}/invoices/{invoice_id}")
 async def get_invoice_detail(
     workspace_id: UUID,
     invoice_id: UUID,
     workspace: WorkspaceContext = Depends(resolve_workspace),
 ) -> dict:
-    """Fetch one invoice (header + lines + payments). Role floor: viewer."""
+    """Fetch one invoice (header + lines + payments). Role floor: viewer.
+
+    Carries the live public /pay link (AO-INV-10) when one exists; a read
+    never mints a token and never shows the link for draft/paid/void.
+    """
     require_role(workspace, "viewer")
-    view = await _load_invoice_scoped(workspace, invoice_id)
+    async with workspace_session(SessionLocal, workspace.workspace_id) as session:
+        view = await _load_invoice_scoped_view(workspace, session, invoice_id)
+        view = await _with_live_public_url(session, view, workspace_id)
     return _attach_pdf_url(view, workspace_id)
 
 

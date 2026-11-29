@@ -93,6 +93,9 @@ export type InvoiceDetail = {
   journal_entry_id: string | null;
   void_reason: string | null;
   hosted_pay_url: string | null;
+  // AO-INV-10: the detail route now carries the live public /pay link when one
+  // exists (never for draft/paid/void, never minted by a GET). This is what
+  // the "Public invoice" row of link-copy-card.tsx renders.
   public_url: string | null;
   pdf_url: string | null;
   lines: InvoiceLine[];
