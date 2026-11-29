@@ -451,22 +451,53 @@ def test_invoice_pdf_uses_the_safe_renderer(monkeypatch):
     assert captured["html"] == "<html><body>INV</body></html>"
 
 
-@WEASYPRINT_SKIP
-def test_specialist_pdf_uses_the_safe_renderer(monkeypatch):
-    """_html_to_pdf routes through the shared safe renderer (AO-PDF-1)."""
+def _fake_safe_render_worker(html: str, conn) -> None:
+    """A stand-in render worker (module-level so spawn can pickle it).
+
+    Records the HTML it was given (to a temp file, since the worker runs in a
+    separate process) and sends a sentinel PDF back. Used to prove that
+    ``_html_to_pdf`` dispatches through the worker — i.e. routes through the
+    shared safe renderer — rather than a raw WeasyPrint call.
+    """
+    import os
+
+    dbg = os.environ.get("AO_FAKE_WORKER_HTML")
+    if dbg:
+        try:
+            with open(dbg, "w", encoding="utf-8") as fh:
+                fh.write(html)
+        except OSError:
+            pass
+    conn.send(b"%PDF-1.4 fake")
+    conn.close()
+
+
+def test_specialist_pdf_uses_the_safe_renderer(tmp_path):
+    """_html_to_pdf dispatches to the shared safe-render worker (AO-PDF-1,
+    AO-UP-3).
+
+    The render runs in a spawned worker process, so a monkeypatch on
+    ``safe_render.render_pdf`` cannot cross the process boundary. Instead we
+    verify the contract at the dispatch boundary: ``_html_to_pdf`` must route
+    through the worker (the function that calls the safe renderer) rather than
+    a raw WeasyPrint call. We stand in for the worker with a module-level fake
+    that records the HTML it was given and sends a sentinel PDF back.
+    """
+    import os
+
     import app.api.specialist_pdf as specialist_pdf
-    import app.pdf.safe_render as safe_render_module
 
-    captured: dict[str, object] = {}
+    html_file = tmp_path / "captured_html.txt"
+    os.environ["AO_FAKE_WORKER_HTML"] = str(html_file)
+    specialist_pdf._render_pdf_worker = _fake_safe_render_worker
+    try:
+        out = specialist_pdf._html_to_pdf("<html><body>DRAFT</body></html>")
+    finally:
+        specialist_pdf._render_pdf_worker = None
+        os.environ.pop("AO_FAKE_WORKER_HTML", None)
 
-    def _fake_render_pdf(html: str) -> bytes:
-        captured["html"] = html
-        return b"%PDF-1.4 fake"
-
-    monkeypatch.setattr(safe_render_module, "render_pdf", _fake_render_pdf)
-    out = specialist_pdf._html_to_pdf("<html><body>DRAFT</body></html>")
     assert out == b"%PDF-1.4 fake"
-    assert captured["html"] == "<html><body>DRAFT</body></html>"
+    assert html_file.read_text(encoding="utf-8") == "<html><body>DRAFT</body></html>"
 
 
 # ---------------------------------------------------------------------------

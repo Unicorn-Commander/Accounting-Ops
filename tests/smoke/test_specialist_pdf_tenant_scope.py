@@ -34,13 +34,33 @@ def _make_client(drafts_dir: Path, role: str, workspace_id: uuid.UUID) -> TestCl
         if role == "viewer" and minimum == "accountant":
             raise HTTPException(status_code=403, detail="Insufficient role")
 
+    # Save the module attributes we overwrite so the context manager restores
+    # them on exit — a leak here (e.g. _html_to_pdf left as the stub) would
+    # corrupt any later test that relies on the real renderer.
+    saved = {
+        name: getattr(specialist_pdf, name)
+        for name in (
+            "_DRAFTS_DIR",
+            "require_role",
+            "assert_entity_in_scope",
+            "_get_entity_display_name",
+            "_html_to_pdf",
+        )
+    }
+
+    class _ScopedClient(TestClient):
+        def __exit__(self, *exc) -> None:
+            super().__exit__(*exc)
+            for name, value in saved.items():
+                setattr(specialist_pdf, name, value)
+
     specialist_pdf._DRAFTS_DIR = drafts_dir
     app.dependency_overrides[resolve_workspace] = resolve
     specialist_pdf.require_role = require_role
     specialist_pdf.assert_entity_in_scope = lambda *_args: None
     specialist_pdf._get_entity_display_name = AsyncMock(return_value="Tenant B")
     specialist_pdf._html_to_pdf = lambda _html: b"tenant-b-pdf"
-    return TestClient(app)
+    return _ScopedClient(app)
 
 
 @pytest.fixture()
