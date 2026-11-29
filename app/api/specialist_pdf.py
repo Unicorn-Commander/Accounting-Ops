@@ -35,6 +35,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import multiprocessing
 import os
 import textwrap
 import zipfile
@@ -316,12 +317,50 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+# ---------------------------------------------------------------------------
+# AO-UP-3: wall-clock cap on the WeasyPrint render
+# ---------------------------------------------------------------------------
+#
+# WeasyPrint's ``write_pdf`` is a C-extension call that holds the GIL for the
+# whole render and has no timeout of its own: a pathological document (a
+# pathological page count, a runaway CSS layout) holds the request — and,
+# under a single-worker uvicorn, the whole process — indefinitely. A thread
+# join cannot interrupt it (the GIL is held inside the C call), so the cap
+# runs the render in a SPAWNED worker process and kills it at the deadline,
+# the same house pattern as the per-page rasterizer in
+# app/categorization/tax_doc_vlm.py (spawn context, pipe, kill).
+
+RENDER_WALL_CLOCK_S = 120.0
+
+# Spawn context: never fork (no inherited secrets/sockets, no
+# fork-from-thread deadlock — see the tax_doc_vlm note).
+_RENDER_MP_CTX = multiprocessing.get_context("spawn")
+
+# The worker target, resolved at dispatch time. Production is the shared
+# safe renderer (app.pdf.safe_render.render_worker); a test may replace this
+# with a function that stands in for the C render (e.g. one that sleeps past
+# the cap). Kept as a module attribute so the dispatch reads the CURRENT
+# binding when it builds the Process (spawn pickles the target by reference).
+#
+# The production worker lives in app.pdf.safe_render (a lightweight module)
+# rather than here: spawn re-imports the target's module in the child, and
+# re-importing this API module (FastAPI router + full app tree) in a fresh
+# interpreter is what the child must avoid.
+_render_pdf_worker: Any = None
+
+
 def _html_to_pdf(html: str) -> bytes:
-    """Render HTML → PDF bytes via the shared safe renderer (AO-PDF-1).
+    """Render HTML → PDF bytes via the shared safe renderer (AO-PDF-1),
+    under a wall-clock cap (AO-UP-3).
 
     The renderer's URL fetcher allows only ``data:`` URIs; ``file:`` and
     ``http(s):`` URLs in the document are refused, so tenant or AI text
     cannot pull local files or internal URLs into the PDF.
+
+    The render runs in a spawned worker process: ``render_pdf`` holds the
+    GIL inside the C call and cannot be interrupted by a thread deadline,
+    but the OS can kill the worker at ``RENDER_WALL_CLOCK_S``. A render that
+    overruns the cap is a visible 504, not a hung request.
 
     Raises HTTP 500 if WeasyPrint is not installed (pip) or if the required
     system libraries (Pango/GObject) are absent — the latter can happen on a
@@ -329,19 +368,96 @@ def _html_to_pdf(html: str) -> bytes:
     caught so the error message is actionable.
     """
     try:
-        from app.pdf.safe_render import render_pdf
+        parent_conn, child_conn = _RENDER_MP_CTX.Pipe(duplex=False)
+    except OSError:
+        parent_conn = child_conn = None
+        proc = None
+    else:
+        # Resolve at dispatch time: the cap runs the worker in a spawned
+        # process, so the target must be a module-level function (spawn
+        # pickles it by reference). A test may replace ``_render_pdf_worker``
+        # to stand in for the C render (e.g. a function that sleeps past the
+        # cap); production uses the shared safe renderer.
+        from app.pdf.safe_render import render_worker as _default_render_worker
 
-        return render_pdf(html)
-    except (ImportError, OSError) as exc:
+        target = _render_pdf_worker or _default_render_worker
+        # The child writes through the *writable* end of the pipe
+        # (``child_conn``); the parent reads through ``parent_conn``.
+        # A single-direction pipe: exactly one end is writable.
+        proc = _RENDER_MP_CTX.Process(
+            target=target,
+            args=(html, child_conn),
+            daemon=True,
+        )
+    if parent_conn is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=(
-                "WeasyPrint renderer unavailable. Ensure weasyprint>=62.0 is in "
-                "main deps and the Docker image includes the required system "
-                "libraries (libpango-1.0-0, libgdk-pixbuf2.0-0, libcairo2, etc.). "
-                f"Underlying error: {exc}"
-            ),
-        ) from exc
+            detail="PDF render worker could not be started (pipe failure).",
+        )
+
+    proc.start()
+    # The parent must not hold the writable end open, or the pipe would
+    # never see EOF when the child exits. Close it once the child is running
+    # (the child holds its own copy of the descriptor, so closing it in the
+    # parent does not affect the child's write).
+    child_conn.close()
+
+    got = parent_conn.poll(RENDER_WALL_CLOCK_S)
+    if got:
+        try:
+            pdf = parent_conn.recv()
+        except (EOFError, OSError):
+            parent_conn.close()
+            if proc.is_alive():
+                proc.kill()
+            proc.join(1)
+            _log.warning(
+                "specialist_pdf render worker died without a result; "
+                "child exitcode=%r", proc.exitcode,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="PDF render worker exited without a result.",
+            ) from None
+        else:
+            parent_conn.close()
+            proc.join(1)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(1)
+            if isinstance(pdf, BaseException):
+                if isinstance(pdf, (ImportError, OSError)):
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=(
+                            "WeasyPrint renderer unavailable. Ensure "
+                            "weasyprint>=62.0 is in main deps and the Docker "
+                            "image includes the required system libraries "
+                            "(libpango-1.0-0, libgdk-pixbuf2.0-0, libcairo2, "
+                            "etc.). Underlying error: " + str(pdf)
+                        ),
+                    ) from None
+                raise pdf
+            return pdf
+
+    # The deadline arrived before a result: the worker is still rendering a
+    # pathological document. Kill it (a thread join cannot interrupt the
+    # GIL-holding C call) and fail the request visibly.
+    parent_conn.close()
+    if proc.is_alive():
+        proc.kill()
+    proc.join(1)
+    _log.warning(
+        "specialist_pdf render overran the %.0fs wall-clock cap; worker killed",
+        RENDER_WALL_CLOCK_S,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+        detail=(
+            f"PDF render timed out after {RENDER_WALL_CLOCK_S:.0f}s. "
+            "The draft is too large or pathological to render."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
