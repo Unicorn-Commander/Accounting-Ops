@@ -13,7 +13,13 @@ import httpx
 
 
 async def stage_invoice_email(view: dict[str, Any]) -> str:
-    """Return draft|skipped. Never sends mail or logs the bearer."""
+    """Return draft|skipped|error. Never sends mail or logs the bearer.
+
+    AO-INV-10b: a refused or failed staging call (HTTP >= 400, or a
+    transport error) returns "error" so the issue route's own email_status
+    is true. "skipped" means no draft attempt was made at all (Email-Ops
+    not configured, no customer email, no workspace id).
+    """
     base = (os.environ.get("EMAIL_OPS_BASE_URL") or "").rstrip("/")
     token = os.environ.get("EMAIL_OPS_TOKEN") or ""
     to_address = (view.get("customer_email") or "").strip()
@@ -67,7 +73,7 @@ async def stage_invoice_email(view: dict[str, Any]) -> str:
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             )
     except httpx.HTTPError:
-        return "skipped"
+        return "error"
     if response.status_code >= 400:
-        return "skipped"
+        return "error"
     return "draft"

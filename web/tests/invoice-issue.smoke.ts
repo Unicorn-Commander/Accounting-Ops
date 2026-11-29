@@ -21,9 +21,9 @@ assert(
     "No email draft was made. Copy the invoice link and send it yourself.",
   "skipped copy"
 );
-// R2-2: `skipped` covers several backend causes (Email-Ops not configured,
-// no customer email, no workspace id, HTTP/network failure). The copy must be
-// true for all of them and must not name a cause.
+// R2-2: `skipped` covers the no-attempt causes (Email-Ops not configured,
+// no customer email, no workspace id). The copy must be true for all of
+// them and must not name a cause.
 assert(
   !/not connected/i.test(emailStatusCopy("skipped")),
   "skipped copy must not claim Email-Ops is not connected"
@@ -32,10 +32,17 @@ assert(
   !/email-ops/i.test(emailStatusCopy("skipped")),
   "skipped copy must not name Email-Ops as the cause"
 );
+// AO-INV-10b: `error` is what the route's answer really says when staging
+// FAILED (stage_invoice_email returns "error" on an HTTP >= 400 or a
+// transport failure), so the copy may name the failure.
 assert(
   emailStatusCopy("error") ===
     "Staging the email in Email-Ops failed. Send the PDF yourself.",
   "error copy"
+);
+assert(
+  /failed/i.test(emailStatusCopy("error")),
+  "error copy must say staging failed"
 );
 // Unknown / missing state must still say something honest, not invent a
 // silent "skipped".

@@ -13,7 +13,13 @@ type LinkCopyCardProps = {
  * AO-INV-1: show the customer-facing links on an issued invoice.
  * The public /pay link (and the hosted Stripe pay link when it exists) with a
  * Copy button so the accountant can hand the customer the link.
- */
+ *
+  * AO-INV-10 (R2): the database stores only a hash of the token, so a read can
+  * never carry the live link. The row renders only when the /issue or the
+  * /pay-link route's answer just gave it. For an issued, unpaid invoice the
+  * card instead says the link is shown once at issue; an admin (the role floor
+  * of the POST /pay-link route) gets the regenerate button in the Actions card.
+  */
 export function LinkCopyCard({ publicUrl, hostedPayUrl }: LinkCopyCardProps) {
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -100,7 +106,13 @@ export function LinkCopyCard({ publicUrl, hostedPayUrl }: LinkCopyCardProps) {
         Links
       </p>
       <div className="space-y-3">
-        {publicUrl && <Row label="Public invoice" value={publicUrl} external />}
+        {publicUrl ? (
+          <Row label="Public invoice" value={publicUrl} external />
+        ) : hostedPayUrl ? null : (
+          <p className="text-xs text-ink-tertiary">
+            The public link is shown once, when the invoice is issued.
+          </p>
+        )}
         {hostedPayUrl && (
           <Row label="Stripe pay" value={hostedPayUrl} external />
         )}
