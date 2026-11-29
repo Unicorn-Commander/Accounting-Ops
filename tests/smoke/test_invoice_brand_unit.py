@@ -15,7 +15,7 @@ from app.api.invoices import LineItemBody, RecordPaymentBody
 from app.api.stripe_webhook import stripe_webhook as checkout_webhook
 from app.api import stripe_webhook as stripe_webhook_module
 from app.ar.invoice_brand.email_draft import stage_invoice_email
-from app.ar.invoice_brand.template import render_invoice_html
+from app.ar.invoice_brand.template import _money, render_invoice_html
 from app.connectors.stripe import checkout
 from app.connectors.stripe.checkout import create_checkout_session, verify_stripe_signature
 
@@ -161,6 +161,67 @@ def test_invoice_html_due_on_receipt_only_when_due_date_equals_issue_date():
     )
     assert "Due <b>on receipt</b>" in same_day
     assert "Due <b>2026-10-01</b>" not in same_day
+
+
+def test_money_rounds_half_up_like_the_invoice_service():
+    """R2-1: the document must round money exactly like the invoice service
+    (ROUND_HALF_UP), not Decimal's default ROUND_HALF_EVEN. A unit price of
+    1.005 is $1.01 on the customer's document because the backend says 1.01."""
+    assert _money("1.005") == "$1.01"
+    assert _money("2.675") == "$2.68"
+    assert _money("2.345") == "$2.35"
+    # A negative amount keeps its sign and rounds the magnitude half-up.
+    assert _money("-1.005") == "-$1.01"
+    assert _money("-2.675") == "-$2.68"
+
+
+def test_invoice_html_printed_lines_add_up_to_the_printed_total():
+    """R2-1: a full invoice whose half-cent unit prices round half-up on the
+    document, and whose printed line amounts, discount and tax add up to the
+    printed total exactly."""
+    html = render_invoice_html(
+        {
+            "invoice_number": "INV-2026-0011",
+            "currency": "USD",
+            "issue_date": "2026-10-01",
+            "due_date": "2026-10-31",
+            "status": "sent",
+            "customer_name": "Hollow Pine LLC",
+            "subtotal": "3.69",
+            "discount_total": "0.505",
+            "tax_total": "0.125",
+            "total": "3.31",
+            "balance_due": "3.31",
+            "lines": [
+                {
+                    "description": "Half-cent A",
+                    "quantity": "1",
+                    "unit_price": "1.005",
+                    "amount": "1.01",
+                },
+                {
+                    "description": "Half-cent B",
+                    "quantity": "1",
+                    "unit_price": "2.675",
+                    "amount": "2.68",
+                },
+            ],
+        }
+    )
+    # Unit prices print half-up, matching the backend, not banker's rounding.
+    assert "$1.01" in html
+    assert "$2.68" in html
+    assert "$1.00" not in html
+    assert "$2.67" not in html
+    # The discount and tax round half-up too.
+    assert "-$0.51" in html
+    assert "$0.13" in html
+    assert "$3.69" in html
+    assert "$3.31" in html
+    # The printed figures add up exactly: subtotal - discount + tax == total.
+    assert Decimal("3.69") - Decimal("0.51") + Decimal("0.13") == Decimal("3.31")
+    # And the printed line amounts sum to the printed subtotal.
+    assert Decimal("1.01") + Decimal("2.68") == Decimal("3.69")
 
 
 def test_invoice_html_hides_the_contact_column_without_a_name():
