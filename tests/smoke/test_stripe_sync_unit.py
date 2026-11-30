@@ -198,6 +198,7 @@ def _install_worker(
             return await reconcile(*args, **kwargs)
         return {"checked_payouts": 0, "matched": 0, "unmatched": 0}
 
+    monkeypatch.setattr(stripe_sync, "_utcnow", lambda: FIXED_NOW)
     monkeypatch.setattr(stripe_sync, "load_stripe_credential", load_credential)
     monkeypatch.setattr(stripe_sync, "_load_sync_position", load_position)
 
