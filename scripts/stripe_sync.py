@@ -123,6 +123,11 @@ _REVIEW_MAPPER_OUTCOMES = frozenset({
 _ADMIN_SESSIONMAKER = None
 
 
+def _utcnow() -> datetime:
+    """Clock seam for the backfill window; tests patch it to a fixed instant."""
+    return datetime.now(tz=timezone.utc)
+
+
 def _admin_sessionmaker():
     """Sessionmaker bound to ADMIN_DATABASE_URL (falls back to DATABASE_URL)."""
     global _ADMIN_SESSIONMAKER
@@ -722,7 +727,7 @@ async def _sync_one_workspace(workspace_id: UUID) -> dict[str, Any]:
         start_date = (
             last_sync - timedelta(seconds=STRIPE_WINDOW_OVERLAP_S)
             if last_sync
-            else datetime.now(tz=timezone.utc) - timedelta(days=DEFAULT_BACKFILL_DAYS)
+            else _utcnow() - timedelta(days=DEFAULT_BACKFILL_DAYS)
         )
         # Stripe filter is unix epoch seconds. The lower bound is pinned in
         # state for every pass of this chain.
