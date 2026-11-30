@@ -212,6 +212,65 @@ def test_html_build_contains_watermark_css():
     assert "CPA REVIEW REQUIRED" in html, "CPA disclaimer text not found in HTML"
 
 
+def _hang_render_worker(html: str, conn) -> None:
+    """A render worker that sleeps past the cap without sending a result.
+
+    Module-level (a spawn child is a separate interpreter and pickles the
+    worker target by reference, so a local function is not reachable). It
+    stands in for a pathological WeasyPrint render: the C call holds the
+    GIL and cannot be interrupted by a thread deadline, so the cap must
+    kill the worker process at the deadline.
+
+    The child must be able to reach this function: it lives in this test
+    module, which the spawn child re-imports (a lightweight import, unlike
+    the heavy API module).
+    """
+    import time
+
+    time.sleep(30)
+    conn.close()
+
+
+@pytest.mark.skipif(
+    not _try_import_weasyprint(),
+    reason="weasyprint not installed",
+)
+@pytest.mark.skipif(
+    not _try_import_markdown(),
+    reason="markdown not installed",
+)
+def test_html_to_pdf_hangs_over_the_cap() -> None:
+    """AO-UP-3: a WeasyPrint render that runs past the wall-clock cap must be
+    killed, not allowed to hold a request forever.
+
+    render_pdf is a C-extension call that holds the GIL and has no timeout
+    of its own, so the cap runs it in a spawned worker process (the same
+    multiprocessing spawn context the tax_doc_vlm rasterizer uses) and
+    kills it on the deadline. Here the worker target is replaced by a
+    function that sleeps past the cap: without the cap the call would block
+    for the full sleep; with it, the worker is killed and a 504 is raised.
+    """
+    import time
+
+    import app.api.specialist_pdf as mod
+    from fastapi import HTTPException
+
+    mod.RENDER_WALL_CLOCK_S = 2.0
+    mod._render_pdf_worker = _hang_render_worker
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(HTTPException) as exc:
+            mod._html_to_pdf("<html><body>x</body></html>")
+        elapsed = time.monotonic() - t0
+    finally:
+        mod.RENDER_WALL_CLOCK_S = 120.0
+        mod._render_pdf_worker = None
+
+    assert exc.value.status_code == 504, f"got {exc.value.status_code}"
+    assert "timed out" in (exc.value.detail or "")
+    assert elapsed < 10.0, f"render took {elapsed:.1f}s (cap did not fire)"
+
+
 def test_slug_meta_coverage():
     """All ordered slugs must have entries in _SLUG_META."""
     from app.api.specialist_pdf import _ORDERED_SLUGS, _SLUG_META

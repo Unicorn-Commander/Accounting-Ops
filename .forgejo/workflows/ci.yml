@@ -114,6 +114,31 @@ jobs:
           cd web
           npm ci
 
+      # AO-CI-1: the web job ran smoke tests only, so a file that does not
+      # compile passed CI and first failed at release. Catch it here, in two
+      # stages:
+      #   1. tsc --noEmit — type-check every file (fast; this is the gate that
+      #      a non-compiling file must trip). No env is needed: the app reads
+      #      its env at request time, and no route is statically prerendered
+      #      at build time (all routes are dynamic, `ƒ`), so the type-check
+      #      and the build below both run with an empty environment.
+      #   2. next build — the production build, so a build-time-only break
+      #      (a bad chunk, a missing import that only the bundler catches) is
+      #      caught here rather than at release.
+      - name: Type-check the web app (tsc --noEmit)
+        run: |
+          set -euo pipefail
+          cd web
+          npx tsc --noEmit
+          echo "tsc --noEmit passed"
+
+      - name: Build the web app (next build)
+        run: |
+          set -euo pipefail
+          cd web
+          npm run build
+          echo "next build passed"
+
       - name: Run web smoke tests
         run: |
           set -euo pipefail
