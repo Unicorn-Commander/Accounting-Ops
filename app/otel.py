@@ -106,6 +106,11 @@ class _RedactingSpanExporter:
         return self._exporter.force_flush(timeout_millis)
 
 
+def _strip_query(u: str) -> str:
+    """Drop the query string from exported URLs (tokens, OAuth codes)."""
+    return u.split("?", 1)[0]
+
+
 def setup_otel(app) -> None:
     if trace is None:
         return
@@ -120,7 +125,9 @@ def setup_otel(app) -> None:
         provider.add_span_processor(processor)
     trace.set_tracer_provider(provider)
     propagate.set_global_textmap(propagate.get_global_textmap())
-    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider)
+    FastAPIInstrumentor.instrument_app(
+        app, tracer_provider=provider, url_filter=_strip_query
+    )
 
 
 def set_actor_attributes(uc_uid: str, agent_id: str | None) -> None:
