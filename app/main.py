@@ -63,6 +63,7 @@ from app.api.tools import consolidated_router, router as tools_router
 from app.api.transactions import router as transactions_router
 from app.api.workspaces import router as workspaces_router
 from app.config import get_settings
+from app.log_redact import setup_log_safety
 from app.otel import audit_span_middleware, setup_otel
 from app.oauth_discovery import (
     MCPPathCORSMiddleware,
@@ -183,6 +184,7 @@ app.add_middleware(
     allowed_origins=settings.mcp_allowed_origins,
 )
 setup_otel(app)
+setup_log_safety()
 if _mcp_http_app is not None:
     # /mcp is gated by MCPAuthMiddleware (validates the uchub Bearer and binds
     # the AuthContext that every tool authorizes against). Traefik already
