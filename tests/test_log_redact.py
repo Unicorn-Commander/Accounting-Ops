@@ -1,7 +1,5 @@
 """AO-LOGLEAK-1: log redaction, quiet clients, OTel url_filter."""
 import logging
-import re
-from pathlib import Path
 
 from uvicorn.logging import AccessFormatter
 
