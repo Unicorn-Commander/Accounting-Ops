@@ -143,11 +143,13 @@ from app.journal.posting import (  # noqa: E402
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
+from app.log_redact import setup_log_safety  # noqa: E402
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
+setup_log_safety()
 log = logging.getLogger("ingest_bofa")
 
 # ---------------------------------------------------------------------------

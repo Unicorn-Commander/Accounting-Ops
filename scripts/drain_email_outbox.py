@@ -373,10 +373,13 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    from app.log_redact import setup_log_safety
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    setup_log_safety()
 
     cfg = load_smtp_config()
     engine = _build_engine()

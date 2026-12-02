@@ -73,10 +73,12 @@ from app.workspace_session import workspace_session
 
 
 _log = logging.getLogger("acctops.stripe_sync")
+from app.log_redact import setup_log_safety  # noqa: E402
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
 )
+setup_log_safety()
 
 DEFAULT_BACKFILL_DAYS = 30
 DEFAULT_LOOP_INTERVAL_S = int(os.getenv("STRIPE_SYNC_INTERVAL_S", "3600"))
