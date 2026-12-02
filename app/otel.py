@@ -83,6 +83,37 @@ def _scrub_span_exception_text(span) -> None:
         pass
 
 
+_URL_ATTRS = ("http.target", "http.url", "url.full", "url.query", "http.route_query")
+
+
+def _strip_query(u: str) -> str:
+    """Drop the query string from exported URLs (tokens, OAuth codes)."""
+    return u.split("?", 1)[0]
+
+
+def _scrub_span_url(span) -> None:
+    """Drop query strings from span URL attributes (AO-LOGLEAK-1c).
+
+    The installed FastAPI instrumentor has no url_filter parameter, so the
+    scrub runs at export time, like the exception scrub above.
+    """
+    try:
+        attrs = getattr(span, "_attributes", None)
+        if attrs is None:
+            return
+        scrubbed = dict(attrs)
+        for key in _URL_ATTRS:
+            if key not in scrubbed:
+                continue
+            if key == "url.query":
+                del scrubbed[key]
+            elif isinstance(scrubbed[key], str):
+                scrubbed[key] = _strip_query(scrubbed[key])
+        span._attributes = scrubbed
+    except Exception:  # noqa: BLE001 - scrubbing must never break export
+        pass
+
+
 class _RedactingSpanExporter:
     """Wraps a SpanExporter: scrubs each span's exception text on export.
 
@@ -97,6 +128,7 @@ class _RedactingSpanExporter:
     def export(self, spans) -> object:
         for span in spans:
             _scrub_span_exception_text(span)
+            _scrub_span_url(span)
         return self._exporter.export(spans)
 
     def shutdown(self) -> None:
@@ -104,11 +136,6 @@ class _RedactingSpanExporter:
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._exporter.force_flush(timeout_millis)
-
-
-def _strip_query(u: str) -> str:
-    """Drop the query string from exported URLs (tokens, OAuth codes)."""
-    return u.split("?", 1)[0]
 
 
 def setup_otel(app) -> None:
@@ -125,9 +152,7 @@ def setup_otel(app) -> None:
         provider.add_span_processor(processor)
     trace.set_tracer_provider(provider)
     propagate.set_global_textmap(propagate.get_global_textmap())
-    FastAPIInstrumentor.instrument_app(
-        app, tracer_provider=provider, url_filter=_strip_query
-    )
+    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider)
 
 
 def set_actor_attributes(uc_uid: str, agent_id: str | None) -> None:
