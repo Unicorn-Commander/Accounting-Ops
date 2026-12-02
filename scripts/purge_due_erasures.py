@@ -416,10 +416,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from app.log_redact import setup_log_safety
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    setup_log_safety()
 
     if args.loop:
         _run_loop(args.interval_s)
