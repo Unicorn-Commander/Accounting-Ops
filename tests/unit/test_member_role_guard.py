@@ -161,6 +161,19 @@ def _accept_session(monkeypatch, *, role: str, creator_is_owner: bool):
         workspace_slug="fictional",
     )
     writes: list[str] = []
+    # AOREM-R3-1: the accept locks memberships by id, one row per statement,
+    # in ascending m.id. The recipient has no membership row (the tests below
+    # expect the brand-new-membership INSERT); the creator has one whose
+    # role/status decide the elevated-creator check.
+    creator_membership_id = uuid4()
+    creator_user_id = uuid4()
+
+    def creator_locked_row():
+        return SimpleNamespace(
+            user_id=creator_user_id, uc_uid="creator-uid",
+            role="owner" if creator_is_owner else "viewer",
+            entity_scope=None, status="active",
+        )
 
     class Session:
         async def __aenter__(self):
@@ -180,10 +193,15 @@ def _accept_session(monkeypatch, *, role: str, creator_is_owner: bool):
                 return SimpleNamespace(
                     first=lambda: SimpleNamespace(id=uuid4(), email=inv.email)
                 )
-            if "u.uc_uid = :creator" in sql:
-                return SimpleNamespace(first=lambda: (1,) if creator_is_owner else None)
-            if sql.startswith("SELECT role::text"):
-                return SimpleNamespace(first=lambda: None)
+            if sql.startswith("SELECT m.id"):
+                ids = [creator_membership_id] if "u.uc_uid = :creator" in sql else []
+                return SimpleNamespace(
+                    scalars=lambda: SimpleNamespace(all=lambda: ids)
+                )
+            if "FOR UPDATE OF m" in sql:
+                mid = str((params or {}).get("mid"))
+                row = creator_locked_row() if mid == str(creator_membership_id) else None
+                return SimpleNamespace(first=lambda: row)
             if not sql.startswith("SELECT"):
                 writes.append(sql)
             return SimpleNamespace(rowcount=1)
@@ -316,6 +334,9 @@ def _cancel_race_session(monkeypatch, *, accept_rowcount: int):
         workspace_slug="fictional",
     )
     calls: list[tuple[str, dict | None]] = []
+    # AOREM-R3-1: the creator's membership is locked by id, one row per
+    # statement, in ascending m.id (the recipient has no membership row).
+    creator_membership_id = uuid4()
 
     class Session:
         async def __aenter__(self):
@@ -336,12 +357,19 @@ def _cancel_race_session(monkeypatch, *, accept_rowcount: int):
                 return SimpleNamespace(
                     first=lambda: SimpleNamespace(id=uuid4(), email=inv.email)
                 )
-            if "u.uc_uid = :creator" in sql:
-                # The creator is still an active owner when checked: the race
-                # window is the demotion/cancel that commits after this read.
-                return SimpleNamespace(first=lambda: (1,))
-            if sql.startswith("SELECT role::text"):
-                return SimpleNamespace(first=lambda: None)
+            if sql.startswith("SELECT m.id"):
+                return SimpleNamespace(
+                    scalars=lambda: SimpleNamespace(all=lambda: [creator_membership_id])
+                )
+            if "FOR UPDATE OF m" in sql:
+                # The creator is still an active owner when locked: the race
+                # window is the demotion/cancel that commits after this lock.
+                return SimpleNamespace(
+                    first=lambda: SimpleNamespace(
+                        user_id=uuid4(), uc_uid="creator-uid", role="owner",
+                        entity_scope=None, status="active",
+                    )
+                )
             if "UPDATE public.workspace_invitation" in sql:
                 return SimpleNamespace(rowcount=accept_rowcount)
             return SimpleNamespace(rowcount=1)
@@ -367,9 +395,17 @@ async def test_accept_after_creator_demotion_race_returns_410(monkeypatch):
     accept_sql = next(sql for sql, _ in calls if "UPDATE public.workspace_invitation" in sql)
     assert "cancelled_at IS NULL" in accept_sql
     assert "accepted_at IS NULL" in accept_sql
-    # The creator read took the share lock for the window it covers.
-    creator_sql = next(sql for sql, _ in calls if "u.uc_uid = :creator" in sql)
-    assert "FOR SHARE OF m" in creator_sql
+    # AOREM-R3-1: the creator's membership is locked (not share-read) inside
+    # the ordered membership lock: candidate ids are read first, then each
+    # row is locked FOR UPDATE OF m, one row per statement.
+    id_read_idx = next(
+        i for i, (sql, _) in enumerate(calls) if sql.startswith("SELECT m.id")
+    )
+    creator_sql = next(sql for sql, _ in calls if "FOR UPDATE OF m" in sql)
+    assert "WHERE m.id = :mid" in creator_sql
+    assert id_read_idx < next(
+        i for i, (sql, _) in enumerate(calls) if "FOR UPDATE OF m" in sql
+    )
 
 
 async def test_accept_when_row_still_pending_returns_200(monkeypatch):

@@ -13,8 +13,12 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOW_ALL_STATUSES = {
     ("app/security/member_removal.py", "remove_person", 0):
         "Removal locks the retained row and distinguishes absent/revoked/paused members.",
+    ("app/api/members.py", "accept_invitation", 0):
+        "AOREM-R3-1: the elevated-accept lock reads candidate membership ids (creator + recipient) before locking; the status is judged on the locked row.",
     ("app/api/members.py", "accept_invitation", 1):
-        "An accepted invitation must inspect and restart a revoked row.",
+        "AOREM-R3-1: the same candidate-id read for a non-elevated invitation (recipient only).",
+    ("app/api/members.py", "accept_invitation", 2):
+        "An accepted invitation must inspect and restart a revoked row; the accept path locks and restarts it itself.",
     ("app/api/members.py", "list_members", 0):
         "The admin list deliberately includes paused members (but excludes revoked ones).",
     ("app/api/provisioning.py", "_seat", 0):

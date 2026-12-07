@@ -907,12 +907,18 @@ async def accept_invitation(
 
             # Authenticated path — provision user_account if missing, then
             # insert/update workspace_membership.
-            # AOREM-R2-4 lock order (the one order, shared with
-            # member_removal.remove_person): recipient's user_account FOR
-            # UPDATE first, then the membership, then the invitation. Removal
-            # additionally takes its advisory lock (seed 218) before all of
-            # these, where it is today; accept takes no advisory lock, so the
-            # two paths can never take two shared rows in opposite orders.
+            # AOREM-R2-4 / AOREM-R3-1 lock order (the one order, shared with
+            # member_removal.remove_person): (1) the recipient's user_account
+            # row FOR UPDATE, (2) the workspace_membership rows this accept
+            # touches — the recipient's and, for an elevated invitation, the
+            # creator's — locked ONE ROW PER STATEMENT in ascending m.id, so
+            # every accept takes any shared pair of memberships in the same
+            # order (two owners accepting elevated invitations from each other
+            # used to take SHARE/UPDATE on the two rows in opposite orders and
+            # deadlock with 40P01), (3) the invitation row. Removal takes its
+            # advisory lock (seed 218) before all of these, where it is today,
+            # and locks only the target's single membership row, so it can
+            # never take two shared rows in opposite orders either.
             user_row = (
                 await session.execute(
                     text(
@@ -962,48 +968,107 @@ async def accept_invitation(
             # existing role wins iff its rank is >= the invitation's rank.
             from app.tenancy import _ROLE_RANK
 
-            # AO-ROLE-1b: an elevated invitation is only as good as its creator.
-            # If they are no longer an active owner, refuse with the same error
-            # as an unknown token, so nothing is learned about why.
-            # AO-RACE-1: read the creator's membership row FOR SHARE so a
+            # AO-ROLE-1b: an elevated invitation is only as good as its
+            # creator — if they are no longer an active owner, refuse with the
+            # same error as an unknown token, so nothing is learned about why.
+            # AO-RACE-1: the creator's membership is read under a lock, so a
             # concurrent demotion or removal blocks behind this check and a
             # cancellation cannot commit between the check and the UPDATE
             # below (a cancelled invitation must not be marked accepted).
+            # AOREM-R3-1: the creator's row and the recipient's row are locked
+            # HERE, together, one row per statement in ascending m.id, BEFORE
+            # any other membership lock in this path. Locking the creator FOR
+            # SHARE here and the recipient FOR UPDATE next let two owners
+            # accepting elevated invitations from each other at the same time
+            # deadlock (each held SHARE on the other's row and wanted UPDATE
+            # on its own; PostgreSQL aborted one with 40P01, which escaped as
+            # a 500). A single ``... ORDER BY id FOR UPDATE`` statement is NOT
+            # a deterministic lock order — PostgreSQL locks rows in scan
+            # order, before the sort (verified on the CI database) — so the
+            # order is enforced here, one statement per row. Removal
+            # (member_removal.remove_person) locks only the target's single
+            # membership row, so it always waits behind this path's first row
+            # and can never take these two rows in a conflicting order.
+            membership_rows: dict[str, Any] = {}
             if inv.role in ELEVATED_ROLES:
-                creator_ok = (
+                lock_ids = (
                     await session.execute(
                         text(
                             """
-                            SELECT 1
+                            SELECT m.id
                             FROM public.workspace_membership m
                             JOIN public.user_account u ON u.id = m.user_id
-                            WHERE m.workspace_id = :wid AND u.uc_uid = :creator
-                              AND m.role IN ('owner', 'client_owner')
-                              AND m.status = 'active'
-                            FOR SHARE OF m
+                            WHERE m.workspace_id = :wid
+                              AND (m.user_id = :uid OR u.uc_uid = :creator)
+                            ORDER BY m.id
                             """
                         ),
-                        {"wid": str(inv.workspace_id), "creator": inv.created_by_uc_uid},
+                        {
+                            "wid": str(inv.workspace_id),
+                            "uid": str(user_id),
+                            "creator": inv.created_by_uc_uid,
+                        },
+                    )
+                ).scalars().all()
+            else:
+                lock_ids = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT m.id
+                            FROM public.workspace_membership m
+                            WHERE m.workspace_id = :wid AND m.user_id = :uid
+                            ORDER BY m.id
+                            """
+                        ),
+                        {"wid": str(inv.workspace_id), "uid": str(user_id)},
+                    )
+                ).scalars().all()
+            for membership_id in lock_ids:
+                locked_row = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT m.user_id, u.uc_uid,
+                                   m.role::text AS role, m.entity_scope, m.status
+                            FROM public.workspace_membership m
+                            JOIN public.user_account u ON u.id = m.user_id
+                            WHERE m.id = :mid
+                            -- AOREM-R3-1: one membership row per statement, in
+                            -- ascending m.id (see the lock-order comment above).
+                            -- OF m: lock ONLY the membership row — locking the
+                            -- joined user_account here too would take
+                            -- account-after-membership, the reverse of the
+                            -- removal order (account first).
+                            FOR UPDATE OF m
+                            """
+                        ),
+                        {"mid": str(membership_id)},
                     )
                 ).first()
-                if creator_ok is None:
+                if locked_row is not None:
+                    membership_rows[str(locked_row.user_id)] = locked_row
+
+            if inv.role in ELEVATED_ROLES:
+                creator_row = next(
+                    (
+                        row
+                        for row in membership_rows.values()
+                        if row.uc_uid == inv.created_by_uc_uid
+                    ),
+                    None,
+                )
+                creator_ok = (
+                    creator_row is not None
+                    and creator_row.role in ("owner", "client_owner")
+                    and creator_row.status == "active"
+                )
+                if not creator_ok:
                     raise HTTPException(
                         status_code=404, detail="invitation not found or expired"
                     )
 
-            existing_row = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT role::text AS role, entity_scope, status
-                        FROM public.workspace_membership
-                        WHERE workspace_id = :wid AND user_id = :uid
-                        FOR UPDATE
-                        """
-                    ),
-                    {"wid": str(inv.workspace_id), "uid": str(user_id)},
-                )
-            ).first()
+            existing_row = membership_rows.get(str(user_id))
 
             import json
 

@@ -233,8 +233,12 @@ async def test_invitation_flag_off_restarts_revoked_membership(monkeypatch):
     rows = iter([
         invitation,
         SimpleNamespace(id=uid, email=invitation.email),
-        SimpleNamespace(role="accountant", entity_scope=None, status="revoked"),
+        SimpleNamespace(
+            user_id=uid, uc_uid="creator-uid",
+            role="accountant", entity_scope=None, status="revoked",
+        ),
     ])
+    membership_id = uuid4()
     writes = []
 
     class Session:
@@ -249,6 +253,12 @@ async def test_invitation_flag_off_restarts_revoked_membership(monkeypatch):
 
         async def execute(self, statement, params):
             sql = str(statement).strip()
+            # AOREM-R3-1: the accept locks memberships by id, one row per
+            # statement; the candidate-id read answers with the one row.
+            if sql.startswith("SELECT m.id"):
+                return SimpleNamespace(
+                    scalars=lambda: SimpleNamespace(all=lambda: [membership_id])
+                )
             if sql.startswith("SELECT"):
                 return SimpleNamespace(first=lambda: next(rows))
             # The accept UPDATE and the conditional revoked-restart UPDATE both

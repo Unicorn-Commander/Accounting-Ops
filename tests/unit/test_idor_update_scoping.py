@@ -340,6 +340,9 @@ class _FakeResult:
     def mappings(self):
         return self
 
+    def scalars(self):
+        return self
+
     def all(self):
         return self._rows
 

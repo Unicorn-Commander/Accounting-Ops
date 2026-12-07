@@ -2390,10 +2390,12 @@ async def test_a_removal_cancels_the_invitation_that_person_had_not_accepted(pg_
 
 
 class PausedAcceptSession(AsyncSession):
-    """Holds the accept's transaction open right after its creator FOR SHARE
-    read (signalled via `paused`, gated by `release`) so the test can commit
-    a cancel inside the AO-RACE-1 window before the accept's guarded UPDATE
-    runs. Only the FIRST FOR SHARE read pauses; later ones return at once."""
+    """Holds the accept's transaction open right after its first membership
+    lock (the creator FOR SHARE read before AOREM-R3-1; the first ordered
+    membership FOR UPDATE after it — both carry a matching marker; signalled
+    via `paused`, gated by `release`) so the test can commit a cancel inside
+    the AO-RACE-1 window before the accept's guarded UPDATE runs. Only the
+    FIRST such read pauses; later ones return at once."""
 
     def __init__(self, *args, paused: asyncio.Event, release: asyncio.Event, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2404,7 +2406,7 @@ class PausedAcceptSession(AsyncSession):
     async def execute(self, statement, *args, **kwargs):
         sql = str(statement)
         result = await super().execute(statement, *args, **kwargs)
-        if "FOR SHARE" in sql and not self._held:
+        if ("FOR SHARE" in sql or "AOREM-R3-1" in sql) and not self._held:
             self._held = True
             self._paused.set()
             await asyncio.wait_for(self._release.wait(), 30)
@@ -2646,4 +2648,161 @@ async def test_demote_and_remove_owner_race_does_not_deadlock(pg, monkeypatch):
     assert len(pats) == 1 and pats[0][0] is True, (
         "the winning removal must revoke T's PAT, got "
         f"{[(row[0],) for row in pats]!r} (expected exactly one revoked PAT)"
+    )
+
+
+# --- AOREM-R3-1: reciprocal elevated accepts must not deadlock ---
+
+
+class PausedReciprocalAccept(AsyncSession):
+    """Pauses each accept session ONCE, right after its first membership-lock
+    statement (the creator FOR SHARE read before AOREM-R3-1; the first ordered
+    membership FOR UPDATE after it — both carry a matching marker). The first
+    session to arrive signals `pauses[0]`, the second `pauses[1]`; all wait on
+    the shared `release`, so the two accepts sit between their creator lock
+    and their recipient lock at the same time — the exact window in which the
+    old SHARE-then-UPDATE order deadlocked (40P01)."""
+
+    _seq = 0
+
+    def __init__(self, *args, pauses: list, release: asyncio.Event, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._idx = PausedReciprocalAccept._seq
+        PausedReciprocalAccept._seq += 1
+        self._pauses = pauses
+        self._release = release
+        self._paused_once = False
+
+    async def execute(self, statement, *args, **kwargs):
+        sql = str(statement)
+        result = await super().execute(statement, *args, **kwargs)
+        if (
+            not self._paused_once
+            and ("FOR SHARE" in sql or "AOREM-R3-1" in sql)
+            and self._idx < len(self._pauses)
+        ):
+            self._paused_once = True
+            self._pauses[self._idx].set()
+            await asyncio.wait_for(self._release.wait(), 30)
+        return result
+
+
+async def test_reciprocal_elevated_accepts_do_not_deadlock(pg, monkeypatch):
+    # AOREM-R3-1: two active owners hold pending elevated invitations from
+    # each other and accept at the same time, on two real connections. The
+    # old order (creator membership FOR SHARE, then recipient membership FOR
+    # UPDATE) deadlocks: A holds SHARE on B's row and wants UPDATE on A's,
+    # B the reverse; PostgreSQL aborts one with 40P01, which escapes as a
+    # 500. Both accepts are paused inside that window and released together.
+    # Contract: both finish 2xx (or one a clean 409/410) — never 500/40P01 —
+    # and both owners are still in at the end.
+    from starlette.requests import Request
+
+    PausedReciprocalAccept._seq = 0
+    await pg.create()
+    wid = pg.workspaces[-1]
+    uid_a, subject_a = await pg.person()
+    await pg.seat(wid, uid_a, role="owner")
+    await pg.sql("UPDATE public.user_account SET email = 'anna@example.com' WHERE id = :u", u=uid_a)
+    uid_b, subject_b = await pg.person()
+    await pg.seat(wid, uid_b, role="owner")
+    await pg.sql("UPDATE public.user_account SET email = 'brad@example.com' WHERE id = :u", u=uid_b)
+
+    token_a = "fictional-invitation-" + uuid4().hex
+    token_b = "fictional-invitation-" + uuid4().hex
+    inv_ids = {}
+    for name, token, email, creator in (
+        ("a", token_a, "anna@example.com", subject_b),  # B invites A (admin)
+        ("b", token_b, "brad@example.com", subject_a),  # A invites B (admin)
+    ):
+        inv_ids[name] = uuid4()
+        await pg.sql(
+            """
+            INSERT INTO public.workspace_invitation
+                (id, workspace_id, email, role, token_hash, expires_at, created_by_uc_uid)
+            VALUES (:id, :w, :email, CAST('admin' AS workspace_role), :hash,
+                    now() + interval '1 day', :by)
+        """,
+            id=inv_ids[name],
+            w=wid,
+            email=email,
+            hash=hashlib.sha256(token.encode()).hexdigest(),
+            by=creator,
+        )
+
+    ctx_a = auth.AuthContext(
+        subject_a, None, (), {"email": "anna@example.com", "email_verified": True}
+    )
+    ctx_b = auth.AuthContext(
+        subject_b, None, (), {"email": "brad@example.com", "email_verified": True}
+    )
+
+    async def fake_authenticate(token):
+        return ctx_a if token == "bearer-a" else ctx_b
+
+    monkeypatch.setattr(auth, "authenticate_token", fake_authenticate)
+    monkeypatch.setattr(members, "_token_email_verified", lambda _: True)
+    request_a = Request({"type": "http", "headers": [(b"authorization", b"Bearer bearer-a")]})
+    request_b = Request({"type": "http", "headers": [(b"authorization", b"Bearer bearer-b")]})
+
+    pauses = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    def accept_session():
+        return PausedReciprocalAccept(
+            pg.runtime, expire_on_commit=False, pauses=pauses, release=release
+        )
+
+    monkeypatch.setattr(members, "SessionLocal", accept_session)
+
+    accept_a = asyncio.create_task(
+        members.accept_invitation(request=request_a, token=token_a)
+    )
+    await asyncio.wait_for(pauses[0].wait(), 30)
+    accept_b = asyncio.create_task(
+        members.accept_invitation(request=request_b, token=token_b)
+    )
+    # Let B reach its own creator lock too. After the fix B may instead be
+    # blocked INSIDE the ordered membership lock (the serialization this fix
+    # wants); that is not a deadlock, so release regardless.
+    try:
+        await asyncio.wait_for(pauses[1].wait(), 2.0)
+    except asyncio.TimeoutError:
+        pass
+    release.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(accept_a, accept_b, return_exceptions=True), 30
+    )
+    for r in results:
+        text_repr = repr(r)
+        assert "40P01" not in text_repr and "deadlock" not in text_repr.lower(), (
+            f"a reciprocal accept died in a deadlock: {text_repr}"
+        )
+        # Both 2xx, or one clean 409/410 refusal; anything else (500, driver
+        # error, other 4xx) is a regression.
+        assert isinstance(r, dict) or (
+            isinstance(r, HTTPException) and r.status_code in (409, 410)
+        ), f"unexpected outcome from a reciprocal accept: {r!r}"
+    owners = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_membership "
+            "WHERE workspace_id = :w AND user_id IN (:ua, :ub) "
+            "AND role IN ('owner','client_owner') AND status = 'active'",
+            w=wid,
+            ua=uid_a,
+            ub=uid_b,
+        )
+    ).scalar_one()
+    assert owners == 2, f"both owners must still be in, got {owners}"
+    accepted = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_invitation "
+            "WHERE id IN (:ia, :ib) AND accepted_at IS NOT NULL",
+            ia=inv_ids["a"],
+            ib=inv_ids["b"],
+        )
+    ).scalar_one()
+    assert accepted == 2, (
+        "both reciprocal accepts must have finished accepted, "
+        f"got {accepted} of 2"
     )

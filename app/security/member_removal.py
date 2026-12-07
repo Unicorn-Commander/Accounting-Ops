@@ -122,17 +122,22 @@ async def remove_person(
     actually keeps an invitation issued before the removal from restarting the
     membership is the time fence in ``accept_invitation``, not this cancel.
 
-    Lock order (AOREM-R2-4, the one order shared with invitation accept in
-    app/api/members.py): (1) the workspace advisory lock (seed 218) where this
-    caller takes it, (2) the target's ``user_account`` row FOR UPDATE,
-    (3) the ``workspace_membership`` row FOR UPDATE, (4) the
+    Lock order (AOREM-R2-4 / AOREM-R3-1, the one order shared with invitation
+    accept in app/api/members.py): (1) the workspace advisory lock (seed 218)
+    where this caller takes it, (2) the target's ``user_account`` row FOR
+    UPDATE, (3) the ``workspace_membership`` row FOR UPDATE, (4) the
     ``workspace_invitation`` rows (locked and revoked unconditionally).
-    Accept takes (2), (3), (4) in the same order, so the two never deadlock.
-    The moment of removal (``revoked_at``) is stamped by the statement that
-    runs AFTER (3) is held, never before a lock wait: a statement that waits
-    for a row lock does not re-evaluate ``clock_timestamp()`` when the holder
-    only locked the row, so a stamp taken in the UPDATE that waits would be
-    older than an invitation created during the wait.
+    Accept takes (2) the recipient's account, (3) the membership rows it
+    touches — recipient's plus, for an elevated invitation, the creator's —
+    one row per statement in ascending ``m.id``, then (4) the invitation, in
+    the same order. Removal locks only the target's SINGLE membership row, so
+    it can never take two shared memberships in a conflicting order; accept's
+    ascending-id rule keeps two concurrent accepts from doing so either. The
+    moment of removal (``revoked_at``) is stamped by the statement that runs
+    AFTER (3) is held, never before a lock wait: a statement that waits for a
+    row lock does not re-evaluate ``clock_timestamp()`` when the holder only
+    locked the row, so a stamp taken in the UPDATE that waits would be older
+    than an invitation created during the wait.
     """
     if actor is not None:
         require_role(actor, "admin")

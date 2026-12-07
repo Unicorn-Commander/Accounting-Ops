@@ -51,6 +51,12 @@ class Session:
         # .first() only, which answers with the next queued row.
         if str(sql).lstrip().upper().startswith(("INSERT", "UPDATE")):
             return SimpleNamespace(rowcount=1, first=lambda: None)
+        # AOREM-R3-1: the accept's ordered membership lock starts with the
+        # candidate-id read; the queued rows below answer the rest.
+        if str(sql).lstrip().startswith("SELECT m.id"):
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: []), first=lambda: None
+            )
         row = next(self.rows)
         return SimpleNamespace(first=lambda: row)
 
@@ -258,9 +264,9 @@ async def test_redemption_verified_matching_email_accepted(monkeypatch):
         email="invited@example.test",
     )
     user = SimpleNamespace(id=uuid4(), email="invited@example.test")
-    # Four data rows: the invitation, the caller account, the existing
-    # membership (none) and the membership audit; the accept UPDATE is a
-    # write that touches exactly one row (AO-RACE-1).
+    # Data rows: the invitation and the caller account; the membership
+    # candidate-id read answers empty (no existing row, AOREM-R3-1) and the
+    # accept UPDATE is a write that touches exactly one row (AO-RACE-1).
     session, mail = setup(monkeypatch, [inv, user, None, None])
     request = Request({"type": "http", "headers": [(b"authorization", b"Bearer synthetic-test")]})
 
