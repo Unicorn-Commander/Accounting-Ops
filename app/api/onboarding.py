@@ -215,8 +215,13 @@ async def _upsert_workspace_membership(
         """
     else:
         role_sql = "role = EXCLUDED.role"
+    # A revoked_at -> NULL write only ever happens on a row the WHERE below
+    # still finds 'active' (an active row carries no revocation moment); a
+    # revoked row is never touched, so this cannot undo a removal (AOREM-R2-1).
     update_sql = (
-        f"status = 'active', {role_sql}" if activate_membership else role_sql
+        f"status = 'active', revoked_at = NULL, {role_sql}"
+        if activate_membership
+        else role_sql
     )
 
     # This upsert cannot undo a removal or pause, regardless of the feature flag.

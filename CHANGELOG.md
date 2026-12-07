@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Before deploy (PR #120)
+
+- security(membership): a removed member stays removed. A removal now dates
+  itself (`workspace_membership.revoked_at`, migration public
+  `0024_membership_revoked_at`, additive; `downgrade` drops the column). Sign-in
+  (REST list, MCP gate) never re-seats a revoked row, and only an invitation
+  created after the removal, by an owner or admin who is still in, restarts it.
+  Release effect: every row revoked before the release is stamped with the
+  migration time, so a pending invitation created before the release no longer
+  restarts a person who was removed before it (invite them again).
+- behaviour(provisioning): `DELETE .../members/{subject}` takes an optional JSON
+  body `{"email": "..."}`; pending invitations to that address are cancelled.
+  Ops-Center should always send it (a subject that never signed in has no
+  account here, and without the email nothing local can be removed).
+- after any roll back of the image and roll forward again, re-run this statement
+  (the previous image removes without a moment and re-seats people at sign-in):
+
+  ```sql
+  UPDATE public.workspace_membership
+     SET revoked_at = clock_timestamp() WHERE status = 'revoked';
+  ```
+
 ### Before deploy (PR #110)
 
 - security(pat): personal access tokens with a NULL `expires_at` are
