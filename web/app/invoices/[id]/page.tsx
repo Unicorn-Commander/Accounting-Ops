@@ -10,6 +10,7 @@ import {
   statusTone,
   type InvoiceDetail
 } from "@/lib/invoices";
+import { LinkCopyCard } from "./link-copy-card";
 import { shortDate } from "@/lib/transactions";
 import { InvoiceActions } from "./invoice-actions";
 
@@ -32,7 +33,11 @@ export default async function InvoiceDetailPage(props: {
   const inv: InvoiceDetail | null = await getInvoiceDetail(workspace.id, id);
   if (!inv) notFound();
 
-  const canWrite = ["owner", "admin", "accountant", "bookkeeper", "cpa"].includes(
+  // Accountant floor — mirrors app.tenancy._ROLE_RANK (accountant and above).
+  // Matches the require_role(workspace, "accountant") floor the backend
+  // enforces on the issue / payments / void routes. Bookkeepers (rank 2)
+  // may not act on invoices, so they are not in this list.
+  const canWrite = ["owner", "admin", "accountant", "cpa", "client_owner", "platform_admin"].includes(
     workspace.role
   );
   const pdfHref = `/api/workspaces/${workspace.id}/invoices/${inv.id}/pdf`;
@@ -171,8 +176,13 @@ export default async function InvoiceDetailPage(props: {
             </Card>
           </div>
 
-          {/* Side rail: meta + actions */}
+          {/* Side rail: links + meta + actions */}
           <div className="space-y-4">
+            <LinkCopyCard
+              publicUrl={null}
+              hostedPayUrl={inv.hosted_pay_url}
+              status={inv.status}
+            />
             <Card>
               <dl className="space-y-2 text-xs">
                 <Meta label="Issue date" value={shortDate(inv.issue_date)} />
@@ -206,7 +216,7 @@ export default async function InvoiceDetailPage(props: {
               )}
             </Card>
 
-            {canWrite && (
+            {canWrite ? (
               <InvoiceActions
                 workspaceId={workspace.id}
                 invoiceId={inv.id}
@@ -214,7 +224,15 @@ export default async function InvoiceDetailPage(props: {
                 balanceDue={inv.balance_due}
                 currency={inv.currency}
                 hasPayments={inv.payments.length > 0}
+                role={workspace.role}
               />
+            ) : (
+              <Card>
+                <p className="text-[11px] text-ink-tertiary">
+                  Invoicing actions (issue, payments, void) need an accountant
+                  or above.
+                </p>
+              </Card>
             )}
           </div>
         </div>

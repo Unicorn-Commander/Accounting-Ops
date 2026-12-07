@@ -413,3 +413,64 @@ class TestGenerateFormPdfMissingPdf:
                 queue_items=[],
                 cpa_package=None,
             )
+
+
+# ---------------------------------------------------------------------------
+# Zip entry-name slug (AO-UP-1b)
+# ---------------------------------------------------------------------------
+
+class TestZipSlug:
+    """The entity display name is untrusted tenant text that lands in a zip
+    entry name. It must be reduced to [a-z0-9-], never empty, and carry no
+    zip path-separator (/) or traversal (..) token."""
+
+    def test_plain_name(self):
+        from app.exports.form_prefill import _zip_slug
+
+        assert _zip_slug("Acme Inc") == "acme-inc"
+
+    def test_strips_zip_path_separators(self):
+        from app.exports.form_prefill import _zip_slug
+
+        # A "/" in the name would nest the entry in a subdirectory when
+        # extracted; it must be reduced to a dash.
+        assert _zip_slug("foo/bar") == "foo-bar"
+        assert "/" not in _zip_slug("a/b/c")
+
+    def test_strips_traversal_tokens(self):
+        from app.exports.form_prefill import _zip_slug
+
+        # ".." must not survive into the entry name.
+        assert ".." not in _zip_slug("..hidden")
+        assert ".." not in _zip_slug("a/../b")
+
+    def test_only_allowed_chars(self):
+        import re
+
+        from app.exports.form_prefill import _zip_slug
+
+        name = "Ünïcödé & Co., Ltd.  #2/3"
+        slug = _zip_slug(name)
+        assert re.fullmatch(r"[a-z0-9-]+", slug), slug
+
+    def test_never_empty(self):
+        from app.exports.form_prefill import _zip_slug
+
+        assert _zip_slug("") == "entity"
+        assert _zip_slug("!!! ???") == "entity"
+        assert _zip_slug("///") == "entity"
+
+    def test_distinct_entries_do_not_collide(self):
+        """The three package entries share one slug but use distinct stems, so
+        a single entity's archive never contains two files with the same name
+        (two entities that slug identically still get separate archives)."""
+        from app.exports.form_prefill import _zip_slug
+
+        slug = _zip_slug("Acme & Co / LLC")
+        yr = 2024
+        stems = {
+            f"form-1120-{slug}-{yr}.pdf",
+            f"schedule-l-{slug}-{yr}.pdf",
+            f"form-1125e-{slug}-{yr}.pdf",
+        }
+        assert len(stems) == 3

@@ -20,6 +20,19 @@ import {
 import { shortDate } from "@/lib/transactions";
 import { cn } from "@/lib/cn";
 
+// Accountant floor — mirrors app.tenancy._ROLE_RANK (accountant and above).
+// Matches the require_role(workspace, "accountant") floor the backend
+// enforces on POST /api/workspaces/{wid}/invoices (create) and on the
+// issue / payments / void routes.
+const ACCOUNTANT_FLOOR_ROLES = [
+  "owner",
+  "admin",
+  "accountant",
+  "cpa",
+  "client_owner",
+  "platform_admin"
+];
+
 type SearchParams = { status?: string };
 
 export default async function InvoicesPage(props: {
@@ -32,6 +45,9 @@ export default async function InvoicesPage(props: {
     ctx.activeEntity?.id && !ctx.isConsolidated ? ctx.activeEntity.id : undefined;
   const canConsolidate = ctx.activeWorkspace
     ? ["owner", "admin"].includes(ctx.activeWorkspace.role)
+    : false;
+  const canCreateInvoice = ctx.activeWorkspace
+    ? ACCOUNTANT_FLOOR_ROLES.includes(ctx.activeWorkspace.role)
     : false;
 
   const data = workspace
@@ -88,12 +104,18 @@ export default async function InvoicesPage(props: {
                 canConsolidate={canConsolidate}
                 size="sm"
               />
-              <Link
-                href="/invoices/new"
-                className="inline-flex items-center gap-1.5 rounded-md bg-brand-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-600"
-              >
-                + New invoice
-              </Link>
+              {canCreateInvoice ? (
+                <Link
+                  href="/invoices/new"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-brand-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-600"
+                >
+                  + New invoice
+                </Link>
+              ) : (
+                <span className="text-[11px] text-ink-tertiary">
+                  Creating invoices needs an accountant or above.
+                </span>
+              )}
             </div>
           }
         />
@@ -187,12 +209,14 @@ export default async function InvoicesPage(props: {
                   )
                 }
                 primaryAction={
-                  <Link
-                    href="/invoices/new"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-brand-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-600"
-                  >
-                    + New invoice
-                  </Link>
+                  canCreateInvoice ? (
+                    <Link
+                      href="/invoices/new"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-brand-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-600"
+                    >
+                      + New invoice
+                    </Link>
+                  ) : undefined
                 }
                 className="border-0 bg-transparent"
               />

@@ -73,10 +73,12 @@ from app.workspace_session import workspace_session
 
 
 _log = logging.getLogger("acctops.stripe_sync")
+from app.log_redact import setup_log_safety  # noqa: E402
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
 )
+setup_log_safety()
 
 DEFAULT_BACKFILL_DAYS = 30
 DEFAULT_LOOP_INTERVAL_S = int(os.getenv("STRIPE_SYNC_INTERVAL_S", "3600"))
@@ -121,6 +123,11 @@ _REVIEW_MAPPER_OUTCOMES = frozenset({
 # goes through workspace_session() as the runtime role, which is what actually
 # enforces isolation — only this one discovery query is privileged.
 _ADMIN_SESSIONMAKER = None
+
+
+def _utcnow() -> datetime:
+    """Clock seam for the backfill window; tests patch it to a fixed instant."""
+    return datetime.now(tz=timezone.utc)
 
 
 def _admin_sessionmaker():
@@ -722,7 +729,7 @@ async def _sync_one_workspace(workspace_id: UUID) -> dict[str, Any]:
         start_date = (
             last_sync - timedelta(seconds=STRIPE_WINDOW_OVERLAP_S)
             if last_sync
-            else datetime.now(tz=timezone.utc) - timedelta(days=DEFAULT_BACKFILL_DAYS)
+            else _utcnow() - timedelta(days=DEFAULT_BACKFILL_DAYS)
         )
         # Stripe filter is unix epoch seconds. The lower bound is pinned in
         # state for every pass of this chain.

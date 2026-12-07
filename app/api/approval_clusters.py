@@ -611,6 +611,13 @@ async def bulk_decide(
                         "error": f"status_{row['status']}",
                     })
                     continue
+                # Entity-scope guard (AO-IDOR-1): a scoped member can only skip
+                # approvals for their own entities — the same per-row check the
+                # single-decide endpoint runs (approvals.py: assert_entity_in_scope).
+                # Without it, a scoped member could bulk-skip another entity's
+                # rows by id. A 403 here rolls back the whole transaction
+                # (workspace_session's session.begin()), so nothing is changed.
+                assert_entity_in_scope(workspace, UUID(row["entity_id"]))
                 await session.execute(
                     text(
                         "UPDATE approval_queue SET status = "

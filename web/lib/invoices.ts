@@ -15,7 +15,6 @@ const INTERNAL_BASE =
 export type InvoiceStatus =
   | "draft"
   | "sent"
-  | "viewed"
   | "partial"
   | "paid"
   | "overdue"
@@ -176,7 +175,6 @@ export function statusTone(
       return "credit";
     case "partial":
     case "sent":
-    case "viewed":
       return "pending";
     case "overdue":
       return "debit";

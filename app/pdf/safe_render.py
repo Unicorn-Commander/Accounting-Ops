@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import html as _html
+import multiprocessing
 import re
 from html.parser import HTMLParser
 
@@ -69,6 +70,26 @@ def render_pdf(html: str) -> bytes:
     resource and renders the document without it.
     """
     return HTML(string=html, url_fetcher=safe_url_fetcher()).write_pdf()
+
+
+def render_worker(
+    html: str, conn: "multiprocessing.connection.PipeConnection"
+) -> None:
+    """AO-UP-3 spawn-child entry point: render in a fresh interpreter.
+
+    Top-level and self-contained so the spawn context can pickle it by
+    reference (spawn re-imports *this* module in the child — a lightweight
+    import, unlike the API module that would call it). The result (bytes) or
+    the exception object itself travels back over the pipe; the parent
+    re-raises or unwraps it. A child that dies without sending anything
+    leaves the parent with a pipe EOF — a visible error, not a hang.
+    """
+    try:
+        conn.send(render_pdf(html))
+    except Exception as exc:  # noqa: BLE001 — sent to the parent, re-raised there
+        conn.send(exc)
+    finally:
+        conn.close()
 
 
 def data_uri_for_bytes(raw: bytes, content_type: str) -> str:

@@ -67,10 +67,12 @@ from app.workspace_session import workspace_session
 
 
 _log = logging.getLogger("acctops.ebay_sync")
+from app.log_redact import setup_log_safety  # noqa: E402
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
 )
+setup_log_safety()
 
 DEFAULT_LOOP_INTERVAL_S = int(os.getenv("EBAY_SYNC_INTERVAL_S", "3600"))
 EBAY_WINDOW_OVERLAP = timedelta(days=1)
