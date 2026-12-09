@@ -40,7 +40,7 @@ For a scripted install, pass the password in; it is never written to `.env`:
 AO_LOCAL_ADMIN_EMAIL=you@example.com AO_LOCAL_ADMIN_PASSWORD='choose-a-strong-one' make selfhost
 ```
 
-Configuration lives in [.env.example](.env.example), the annotated reference for every variable. Names you will meet first (values come from your own environment, never commit them):
+Configuration lives in [.env.example](.env.example), the annotated reference for the main variables. Names you will meet first (values come from your own environment, never commit them):
 
 | Variable(s) | Purpose |
 |---|---|
@@ -51,7 +51,7 @@ Configuration lives in [.env.example](.env.example), the annotated reference for
 | `KEYCLOAK_REALM_URL`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` | SSO realm and client, only in `keycloak` mode. |
 | `GARAGE_S3_ENDPOINT`, `GARAGE_S3_ACCESS_KEY`, `GARAGE_S3_SECRET_KEY` | Object storage for document uploads. |
 | `LLM_ENDPOINT_URL`, `LLM_MODEL`, `LLM_API_KEY` | Optional receipt/vision model route. |
-| `ACCTOPS_SERVICE_TOKENS` | Scoped service tokens for worker agents. |
+| `ACCTOPS_SERVICE_TOKENS` | Scoped service tokens for worker agents; set in the environment as a JSON map, not in [.env.example](.env.example) (see [app/auth.py](app/auth.py)). |
 
 `AO_LOCAL_ADMIN_PASSWORD` is read by the bootstrap script only, to produce the stored hash; it is not part of [.env.example](.env.example).
 
@@ -69,7 +69,7 @@ The quick start runs the app as a least-privilege database role. Ports bind to l
 
 ## Hosted version
 
-Hosted by Magic Unicorn at [https://unicorncommander.ai](https://unicorncommander.ai), where a Free account is open.
+Hosted by Magic Unicorn at [https://unicorncommander.ai](https://unicorncommander.ai).
 
 ## Contributing and security
 
