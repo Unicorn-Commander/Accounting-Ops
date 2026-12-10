@@ -594,6 +594,14 @@ async def send_chat_message(
         # sorts AFTER the user message inserted above (both are in the same
         # transaction so plain now() would give identical timestamps and the
         # message list would render the assistant placeholder first).
+        #
+        # AO-CHAT-MODEL-LABEL-1 (F5): the placeholder's model is NULL, not the
+        # requested alias. The answerer is only known AFTER the call (the
+        # runner's stop frame), and naming the ask would be a lie if the
+        # gateway routed to a different group — or if the turn is cancelled
+        # and the completion UPDATE never runs. The completion UPDATE
+        # (below) sets model from the stop payload; until then the row
+        # carries no model name, matching the bubble.
         assistant_msg = (
             await session.execute(
                 text(
@@ -605,7 +613,7 @@ async def send_chat_message(
                     ) VALUES (
                         gen_random_uuid(), :wid, :eid, :sid, 'assistant',
                         CAST(:content AS jsonb), now() + interval '1 ms',
-                        :model, :backend
+                        NULL, :backend
                     )
                     RETURNING id::text AS id
                     """
@@ -615,7 +623,6 @@ async def send_chat_message(
                     "eid": entity_id,
                     "sid": str(session_id),
                     "content": json.dumps({"type": "text", "text": ""}),
-                    "model": (body.model or DEFAULT_MODEL),
                     "backend": DEFAULT_BACKEND,
                 },
             )
