@@ -31,6 +31,7 @@ the socket only exists to satisfy the postmaster.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
@@ -119,6 +120,87 @@ def _short_scratch_root() -> pathlib.Path:
     )
 
 
+_ENV_KEYS = ("DATABASE_URL", "ADMIN_DATABASE_URL", "AO_EDITION", "AO_SMART_GATE_ENABLED")
+
+# Globals as they were BEFORE this file ever touched them, captured once by
+# chat_endpoint_env before any provisioning. _restore_original_globals() puts
+# them back.
+_ORIG_ENV: dict[str, str | None] = {}
+_ORIG_ENGINE: Any = None
+_ORIG_SESSIONLOCAL: Any = None
+
+
+def _apply_scratch_globals(app_dsn: str) -> None:
+    """Point the app's env + engine at the scratch DSN (community edition,
+    smart gate off — this test never asks the gateway)."""
+    import os
+
+    import app.config as cfg
+    import app.db as db
+    from sqlalchemy.pool import NullPool
+
+    import app.api.chat as chat_api
+
+    for k, v in (
+        ("DATABASE_URL", app_dsn),
+        ("ADMIN_DATABASE_URL", app_dsn),
+        ("AO_EDITION", "community"),  # skip the enterprise smart-inference gate
+        ("AO_SMART_GATE_ENABLED", "off"),
+    ):
+        os.environ[k] = v
+    cfg.get_settings.cache_clear()
+
+    # NullPool: the setup seeds and every test connect/dispose on a
+    # DIFFERENT event loop than TestClient's anyio portal runs the endpoint
+    # on (pytest-asyncio pins a session loop; the StreamingResponse runs on
+    # anyio's portal). A pooled asyncpg connection is bound to the loop it
+    # was created on, so reusing a pooled conn across loops raises
+    # "attached to a different loop". NullPool opens a fresh connection per
+    # checkout, which is always bound to the currently-active loop.
+    db.engine = db.create_async_engine(app_dsn, poolclass=NullPool)
+    db.SessionLocal = db.async_sessionmaker(
+        db.engine, class_=db.AsyncSession, expire_on_commit=False
+    )
+    chat_api.SessionLocal = db.SessionLocal
+
+
+def _restore_original_globals() -> None:
+    """Undo _apply_scratch_globals: put env, the settings cache and the app
+    engine back exactly as they were before this file ran.
+
+    This MUST run after every test in this file (see _scratch_globals_per_test):
+    the session-scoped scratch server outlives each test, but AO_EDITION=
+    community short-circuits app.tenancy.aggregate_scope to pass-through and a
+    leaked scratch DATABASE_URL points the app at a test-private server, so any
+    other module's tests running AFTER this file in the same session would see
+    wrong globals (that leak broke every Brigade/federation-scoped smoke test
+    once the file was added).
+    """
+    import asyncio
+    import os
+
+    import app.config as cfg
+    import app.db as db
+
+    import app.api.chat as chat_api
+
+    for k, v in _ORIG_ENV.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    cfg.get_settings.cache_clear()
+    if db.engine is not None and db.engine is not _ORIG_ENGINE:
+        # Only ever dispose the scratch engine this file created.
+        try:
+            asyncio.run(db.engine.dispose())
+        except Exception:
+            pass
+    db.engine = _ORIG_ENGINE
+    db.SessionLocal = _ORIG_SESSIONLOCAL
+    chat_api.SessionLocal = _ORIG_SESSIONLOCAL
+
+
 @pytest.fixture(scope="session")
 def chat_endpoint_env():
     """Stand up a scratch Postgres, apply the repo's tenant migrations, point
@@ -144,7 +226,6 @@ def chat_endpoint_env():
     on a dedicated event loop (``asyncio.run``) so it never shares a loop with
     pytest-asyncio's session loop or TestClient's anyio portal.
     """
-    import app.config as cfg
     import app.db as db
 
     repo = pathlib.Path(__file__).resolve().parents[2]
@@ -263,43 +344,17 @@ def chat_endpoint_env():
         # Loopback TCP asyncpg DSN — the app's engine and alembic's env.py both
         # connect over it (the tenant env.py converts +asyncpg → +psycopg2
         # itself, so the same DSN serves both drivers).
+        # Loopback TCP asyncpg DSN — the app's engine and alembic's env.py both
+        # connect over it (the tenant env.py converts +asyncpg → +psycopg2
+        # itself, so the same DSN serves both drivers). ADMIN_DATABASE_URL is
+        # the ASYNC DSN: the public env.py builds an asyncpg engine from it,
+        # and the tenant env.py converts +asyncpg → +psycopg2 itself
+        # (env.py:30-31).
         app_dsn_local = (
             f"postgresql+asyncpg://acctops:{pw}@{host}:{port}/{dbname}"
         )
         app_dsn_holder[0] = app_dsn_local
-
-        os.environ["DATABASE_URL"] = app_dsn_local
-        # alembic's env.py derives its URL from get_admin_database_url() →
-        # ADMIN_DATABASE_URL (preferred) or DATABASE_URL. Point both at the
-        # scratch loopback server so the migrations run against it.
-        #
-        # ADMIN_DATABASE_URL is the ASYNC DSN: the PUBLIC env.py builds an
-        # asyncpg engine from it, and the TENANT env.py converts
-        # ``+asyncpg`` → ``+psycopg2`` itself (env.py:30-31). Using the sync
-        # DSN here would break the public migration (psycopg2 is not async).
-        os.environ["ADMIN_DATABASE_URL"] = app_dsn_local
-        os.environ["AO_EDITION"] = "community"  # skip the enterprise smart-inference gate
-        os.environ["AO_SMART_GATE_ENABLED"] = "off"
-        cfg.get_settings.cache_clear()
-
-        # Rebuild the app's engine + sessionmaker against the scratch DSN.
-        #
-        # NullPool: the setup seeds and every test connect/dispose on a
-        # DIFFERENT event loop than TestClient's anyio portal runs the endpoint
-        # on (pytest-asyncio pins a session loop; the StreamingResponse runs on
-        # anyio's portal). A pooled asyncpg connection is bound to the loop it
-        # was created on, so reusing a pooled conn across loops raises
-        # "attached to a different loop". NullPool opens a fresh connection per
-        # checkout, which is always bound to the currently-active loop.
-        from sqlalchemy.pool import NullPool
-
-        old_engine_holder[0] = db.engine
-        old_sessionlocal_holder[0] = db.SessionLocal
-        db.engine = db.create_async_engine(app_dsn_local, poolclass=NullPool)
-        db.SessionLocal = db.async_sessionmaker(
-            db.engine, class_=db.AsyncSession, expire_on_commit=False
-        )
-        chat_api.SessionLocal = db.SessionLocal
+        _apply_scratch_globals(app_dsn_local)
 
         # Apply BOTH migration chains, in the deploy order
         # (scripts/integration_env.py):
@@ -362,16 +417,19 @@ def chat_endpoint_env():
 
         asyncio.run(_seed())
 
-    import asyncio
+    global _ORIG_ENGINE, _ORIG_SESSIONLOCAL
+    # Capture the globals BEFORE any provisioning touches them.
+    _ORIG_ENV.update({k: os.environ.get(k) for k in _ENV_KEYS})
+    _ORIG_ENGINE = db.engine
+    _ORIG_SESSIONLOCAL = db.SessionLocal
 
-    old_engine_holder: list = [None]
-    old_sessionlocal_holder: list = [None]
     app_dsn_holder: list = [None]
     _provision()
-    saved = {
-        k: os.environ.get(k)
-        for k in ("DATABASE_URL", "ADMIN_DATABASE_URL", "AO_EDITION", "AO_SMART_GATE_ENABLED")
-    }
+    # Provisioning is done: hand the process-wide globals straight back. The
+    # scratch server stays up, but env + engine are only re-pointed at it for
+    # the duration of each test in this file (_scratch_globals_per_test), so
+    # no other module's tests inherit community mode or the scratch DSN.
+    _restore_original_globals()
     app_dsn = app_dsn_holder[0]
 
     try:
@@ -383,24 +441,21 @@ def chat_endpoint_env():
                 [str(pg_bin / "pg_ctl"), "stop", "-D", str(data), "-m", "immediate"],
                 cwd=repo, stdout=_log, stderr=subprocess.STDOUT, check=False,
             )
-        import app.config as cfg2
-        import app.db as db2
-
-        cfg2.get_settings.cache_clear()
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        try:
-            if db2.engine is not None:
-                asyncio.run(db2.engine.dispose())
-        except Exception:
-            pass
-        db2.engine = old_engine_holder[0]
-        db2.SessionLocal = old_sessionlocal_holder[0]
-        chat_api.SessionLocal = old_sessionlocal_holder[0]
+        _restore_original_globals()  # safety net; the per-test fixture already did
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _scratch_globals_per_test(chat_endpoint_env):
+    """Point env + engine at the scratch server for ONE test, then restore.
+
+    The scratch Postgres is session-scoped (provisioning it costs seconds);
+    the global re-pointing is per-test. Everything in this module's test
+    functions — and only those — runs against the scratch globals.
+    """
+    _apply_scratch_globals(chat_endpoint_env)
+    yield
+    _restore_original_globals()
 
 
 # ---------------------------------------------------------------------------
