@@ -2954,3 +2954,48 @@ async def test_self_host_keeps_the_self_service_workspace(pg, monkeypatch, claim
         assert (seats, named) == (1, 1)
     finally:
         await _drop_minted(pg)
+
+
+# --- AO-FREE-ADMIT-1 r3: a hosted caller never reaches the self-service mint ---
+
+
+async def _entitled_org_seat(pg, ops_center, seat_status):
+    """An entitled org workspace, with the caller holding a seat in ``seat_status``."""
+    body = await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, status=seat_status, role="owner")
+    ops_center.value = EntitlementResult(
+        "entitled", org_id=body["org_id"], org_name="Fictional Org", org_role="owner"
+    )
+    return wid, subject
+
+
+async def _seat_count(pg, subject):
+    return (await _rows_for(pg, subject))[1]
+
+
+async def test_suspended_seat_in_an_entitled_org_gets_403_and_no_workspace(pg, ops_center):
+    wid, subject = await _entitled_org_seat(pg, ops_center, "suspended")
+    before_ws = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    assert (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one() == before_ws
+    assert await _seat_count(pg, subject) == 1  # only the seeded, still suspended seat
+    status = (
+        await pg.sql(
+            "SELECT m.status FROM public.workspace_membership m "
+            "JOIN public.user_account u ON u.id = m.user_id WHERE u.uc_uid = :s",
+            s=subject,
+        )
+    ).scalar_one()
+    assert status == "suspended"
+
+
+async def test_active_seat_in_an_entitled_org_gets_that_workspace(pg, ops_center):
+    wid, subject = await _entitled_org_seat(pg, ops_center, "active")
+    made = await _provision_first(subject)
+    assert made["workspace_id"] == str(wid)
+    assert made["already_existed"] is True
+    assert await _seat_count(pg, subject) == 1

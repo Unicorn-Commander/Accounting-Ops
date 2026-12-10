@@ -66,26 +66,59 @@ NOT_ENTITLED_DETAIL = (
 )
 
 
-def _may_self_serve_first_workspace(state: str, auth: AuthContext) -> bool:
-    """True when the self-service first-workspace mint may run (fail closed).
+def _is_self_host(auth: AuthContext) -> bool:
+    """True for a real self-host install, told apart from a hosted deployment.
 
-    "existing" always passes (the caller already has a workspace; the duplicate
-    guard hands it back and mints nothing). "disabled" passes only for a real
-    self-host install, told apart from a hosted deployment by two facts:
-    the caller's token was issued by the local login (``iss == "ao-local"``), or
+    The caller's token was issued by the local login (``iss == "ao-local"``), or
     neither entitlement switch (``PROVISIONING_ENABLED``,
     ``AO_ENTITLED_PROVISIONING``) is on, so Ops-Center is not in the loop at all.
-    A hosted deployment (a switch on) answering "disabled" for a non-local
-    caller (no bearer, no auto-provision right) is refused. Every other state,
-    including "not_entitled" and anything unknown, is refused.
     """
-    if state == "existing":
-        return True
-    if state != "disabled":
-        return False
     if auth.claims.get("iss") == "ao-local":
         return True
     return not (entitled_provisioning_enabled() or provisioning_enabled())
+
+
+def _may_self_serve_first_workspace(state: str, auth: AuthContext) -> bool:
+    """True when the self-service first-workspace mint may run (fail closed).
+
+    Only a real self-host install (see ``_is_self_host``) may mint, and only for
+    "disabled" or "existing" (the duplicate guard hands back what it has). On a
+    hosted deployment nothing reaches the mint: "existing" is answered from the
+    caller's ACTIVE seat or refused, and "not_entitled", "disabled" and any
+    unknown state are refused.
+    """
+    if state not in ("existing", "disabled"):
+        return False
+    return _is_self_host(auth)
+
+
+async def _active_seat_workspace(
+    user_id: uuid.UUID, workspace_id: uuid.UUID | None
+) -> dict[str, Any] | None:
+    """The workspace ``workspace_id`` when the user holds an ACTIVE seat in it."""
+    if workspace_id is None:
+        return None
+    async with SessionLocal() as session:
+        row = (
+            (
+                await session.execute(
+                    text(
+                        """
+                        SELECT w.id::text AS id, w.slug AS slug,
+                               w.display_name AS display_name
+                        FROM public.workspace_membership m
+                        JOIN public.workspace w ON w.id = m.workspace_id
+                        WHERE m.user_id = :uid AND m.workspace_id = :wid
+                          AND m.status = 'active' AND w.status = 'active'
+                        """
+                    ),
+                    {"uid": str(user_id), "wid": str(workspace_id)},
+                )
+            )
+            .mappings()
+            .first()
+        )
+    return dict(row) if row else None
 
 
 _VALID_TIERS = {"shared", "premium", "enterprise"}
@@ -453,11 +486,26 @@ async def provision_first_workspace(
             "status": "active",
             "already_existed": False,
         }
-    # AO-FREE-ADMIT-1: only an entitled caller (above), a caller who already has
-    # a workspace ("existing", handled by the duplicate guard below), or a real
-    # self-host install may reach the self-service mint. "not_entitled" and any
-    # state this code does not know FAIL CLOSED: no user row, no schema, nothing.
+    # AO-FREE-ADMIT-1: on a hosted deployment the self-service mint is never
+    # reached. "existing" is answered from the caller's ACTIVE seat (a suspended
+    # or revoked seat is refused); "not_entitled" and any state this code does
+    # not know FAIL CLOSED. Only the "existing" branch looks up the user row
+    # (via _ensure_user_account, a no-op for a known user); a not_entitled or
+    # unknown caller is refused before any row, schema or membership is written.
     if not _may_self_serve_first_workspace(entitled.state, auth):
+        if entitled.state == "existing":
+            uid = await _ensure_user_account(
+                auth.uc_uid, autoprovision=auth.may_autoprovision
+            )
+            seat = await _active_seat_workspace(uid, entitled.workspace_id)
+            if seat is not None:
+                return {
+                    "workspace_id": seat["id"],
+                    "slug": seat["slug"],
+                    "display_name": seat["display_name"],
+                    "status": "active",
+                    "already_existed": True,
+                }
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=NOT_ENTITLED_DETAIL,
