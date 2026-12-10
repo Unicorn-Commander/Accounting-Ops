@@ -86,15 +86,17 @@ def _reported_model(
                 reported = chunk_model.strip()
     except Exception:  # noqa: BLE001 - a label must never break a turn
         reported = None
+    # A client that says it served the last call from its fallback rung
+    # (last_served_by == "fallback", set by _FailoverClientBase._note in
+    # app/llm_client.py) IS the gateway-reported answerer: trust its
+    # last_model even when the streamed chunks report nothing. Duck-typed by
+    # attribute so tests can script the rung without a real OpenAI client.
+    if getattr(client, "last_served_by", None) == "fallback":
+        last_model = getattr(client, "last_model", None)
+        if isinstance(last_model, str) and last_model.strip():
+            return last_model.strip()
     if not reported or reported == requested:
         return None
-    try:
-        from app.llm_client import FailoverClient
-
-        if isinstance(client, FailoverClient) and getattr(client, "last_served_by", "primary") == "fallback":
-            return client.last_model or reported
-    except Exception:  # noqa: BLE001 - failover stamping is best-effort
-        pass
     return reported
 DEFAULT_BACKEND = os.environ.get("CHAT_DEFAULT_BACKEND", "openrouter")
 DEFAULT_OPENROUTER_URL = os.environ.get(
@@ -339,16 +341,20 @@ async def stream_assistant_turn(
         }
         return
 
-    # Late imports — only needed when chat is actually used.
+    # Late imports — only needed when chat is actually used. Imported at
+    # call time (not cached at module load) so tests can monkeypatch the
+    # mcp classes without touching this module's namespace.
     try:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        import mcp as _mcp_pkg
+        import mcp.client.streamable_http as _mcp_streamable
     except ImportError:
         yield {
             "type": "error",
             "message": "mcp[cli] SDK not installed in this container",
         }
         return
+    ClientSession = _mcp_pkg.ClientSession
+    streamablehttp_client = _mcp_streamable.streamablehttp_client
 
     state = _TurnState()
     state.messages.append({"role": "system", "content": system_prompt})
