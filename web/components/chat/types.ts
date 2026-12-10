@@ -116,7 +116,10 @@ export type StreamEvent =
       user_message_id: string;
       assistant_message_id: string;
       persona: string;
-      model: string;
+      // AO-CHAT-MODEL-LABEL-1: the session frame never names the answering
+      // model (it is only known after the call) — the API sends model:null and
+      // the runner's stop frame carries the gateway-reported group.
+      model: string | null;
     }
   | { type: "text_delta"; text: string }
   | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
