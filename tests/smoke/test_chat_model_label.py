@@ -1,8 +1,9 @@
 """AO-CHAT-MODEL-LABEL-1: the chat label is the gateway-REPORTED model group.
 
 The CFO chat bubble (and the saved chat_message history) must carry the model
-group the GATEWAY REPORTS for the answer — the response's model field and/or
-the x-litellm-model-group response header (LiteLLM) — read AFTER the call.
+group the GATEWAY REPORTS for the answer — the response chunk's model field —
+read AFTER the call. (The x-litellm-model-group response header is not
+readable from the OpenAI SDK's AsyncStream, so it is not a source here — F4.)
 When nothing is reported the label is null, and the bubble shows no model
 name. The requested alias (e.g. "accounting-ops-opus") is never streamed or
 saved as if it were the answering model: a fallback answer from
@@ -157,11 +158,10 @@ async def test_reported_group_labels_stream_and_history(monkeypatch):
 
 
 async def test_reported_group_wins_over_openrouter_echo(monkeypatch):
-    """When the response's model field is a provider id (not a model group)
-    and the x-litellm-model-group header carries the group, the header wins.
-    The header is read from the live response; here the runner's reader is
-    exercised through the chunk field, and the header path is unit-tested
-    against _reported_model directly below."""
+    """The label is the model field the response reports — here an OpenRouter
+    provider id, which is still the answerer's identity (not the requested
+    alias). The x-litellm-model-group header is not read by the runner (F4),
+    so the chunk field is the sole source."""
     chunks = [
         _chunk(OPENROUTER_ID, _delta("ok")),
     ]
@@ -246,40 +246,70 @@ async def test_failover_rung_keeps_its_label(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _reported_model unit tests (header + chunk precedence, echo, blanks)
+# _reported_model unit tests (chunk model, echo, blanks, failover rung)
+#
+# AO-CHAT-MODEL-LABEL-1 F4: the header branch was removed — the OpenAI SDK's
+# AsyncStream does not surface the x-litellm-model-group response header to
+# the runner, so it was unreachable. The only reportable source is the chunk
+# ``model`` field (plus the failover rung's last_model).
 # ---------------------------------------------------------------------------
 
 
-def _h(headers: dict[str, str] | None) -> Any:
-    return types.SimpleNamespace(get=lambda k, default=None: headers.get(k, default) if headers else default)
-
-
 @pytest.mark.parametrize(
-    ("headers", "chunk_model", "requested", "expected"),
+    ("chunk_model", "requested", "expected"),
     [
-        ({"x-litellm-model-group": REPORTED_GROUP}, None, REQUESTED_ALIAS, REPORTED_GROUP),
-        (None, REPORTED_GROUP, REQUESTED_ALIAS, REPORTED_GROUP),
-        ({"x-litellm-model-group": REPORTED_GROUP}, OPENROUTER_ID, REQUESTED_ALIAS, REPORTED_GROUP),
-        ({"x-litellm-model-group": "   "}, REPORTED_GROUP, REQUESTED_ALIAS, REPORTED_GROUP),
-        (None, None, REQUESTED_ALIAS, None),
-        (None, REQUESTED_ALIAS, REQUESTED_ALIAS, None),
-        ({"x-litellm-model-group": REQUESTED_ALIAS}, None, REQUESTED_ALIAS, None),
-        (None, "  spaced-group  ", REQUESTED_ALIAS, "spaced-group"),
-        (None, 123, REQUESTED_ALIAS, None),  # non-str is ignored
+        (REPORTED_GROUP, REQUESTED_ALIAS, REPORTED_GROUP),
+        (OPENROUTER_ID, REQUESTED_ALIAS, OPENROUTER_ID),
+        (None, REQUESTED_ALIAS, None),
+        (REQUESTED_ALIAS, REQUESTED_ALIAS, None),  # echoing the alias is no info
+        ("  spaced-group  ", REQUESTED_ALIAS, "spaced-group"),
+        (123, REQUESTED_ALIAS, None),  # non-str is ignored
+        ("", REQUESTED_ALIAS, None),  # blank
     ],
 )
-def test_reported_model_precedence(headers, chunk_model, requested, expected):
+def test_reported_model_precedence(chunk_model, requested, expected):
     chunk = types.SimpleNamespace(model=chunk_model)
-    assert chat_runner._reported_model(None, chunk, _h(headers), requested) == expected
-
-
-def test_reported_model_header_from_mapping_without_get():
-    # A plain dict (no .get bound oddly) must still work.
-    assert chat_runner._reported_model(None, None, {"x-litellm-model-group": REPORTED_GROUP}, REQUESTED_ALIAS) == REPORTED_GROUP
+    assert chat_runner._reported_model(None, chunk, requested) == expected
 
 
 def test_reported_model_never_raises_on_weird_input():
-    assert chat_runner._reported_model(object(), object(), object(), REQUESTED_ALIAS) is None
+    assert chat_runner._reported_model(object(), object(), REQUESTED_ALIAS) is None
+
+
+# ---------------------------------------------------------------------------
+# F6: the fallback rung's last_model is trusted, but a rung that merely
+# re-states the requested alias reports no new information (None).
+# ---------------------------------------------------------------------------
+
+
+class _RungClient:
+    """Duck-types the failover client's last_served_by / last_model surface."""
+
+    def __init__(self, served_by: str, last_model: str | None) -> None:
+        self.last_served_by = served_by
+        self.last_model = last_model
+
+
+def test_failover_rung_labels_with_its_model():
+    client = _RungClient("fallback", REPORTED_GROUP)
+    assert chat_runner._reported_model(client, None, REQUESTED_ALIAS) == REPORTED_GROUP
+
+
+def test_failover_rung_echoing_alias_is_null():
+    client = _RungClient("fallback", REQUESTED_ALIAS)
+    assert chat_runner._reported_model(client, None, REQUESTED_ALIAS) is None
+
+
+def test_failover_rung_blank_last_model_is_null():
+    client = _RungClient("fallback", "   ")
+    assert chat_runner._reported_model(client, None, REQUESTED_ALIAS) is None
+
+
+def test_primary_rung_ignores_last_model():
+    # last_served_by == "primary" -> last_model is NOT the gateway's report;
+    # fall through to the chunk field (None here) -> None.
+    client = _RungClient("primary", REPORTED_GROUP)
+    assert chat_runner._reported_model(client, None, REQUESTED_ALIAS) is None
 
 
 # ---------------------------------------------------------------------------

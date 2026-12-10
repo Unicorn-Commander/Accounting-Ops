@@ -56,31 +56,30 @@ DEFAULT_MODEL = os.environ.get(
 
 
 def _reported_model(
-    client: Any, chunk: Any, headers: Any = None, requested: str | None = None
+    client: Any, chunk: Any, requested: str | None = None
 ) -> str | None:
     """The model group the gateway REPORTS for this answer, or None.
 
     AO-CHAT-MODEL-LABEL-1: the label shown to the user must be the model that
-    ANSWERED, not the alias the app asked for. LiteLLM stamps the model group
-    on the response: the ``x-litellm-model-group`` header, or the ``model``
-    field on each stream chunk (and the final chunk for streams). Only values
-    that differ from the requested alias are trusted — a gateway echoing the
-    requested name back is no information, and an OpenRouter response's
-    provider id (e.g. ``anthropic/claude-...``) is not the alias this app
-    routes with. When nothing is reported the label is None: the bubble then
-    shows no model name, which is more truthful than naming the ask.
+    ANSWERED, not the alias the app asked for. The gateway stamps the model
+    group on the ``model`` field of each stream chunk (the final chunk for a
+    stream). Only values that differ from the requested alias are trusted — a
+    gateway echoing the requested name back is no information, and an
+    OpenRouter response's provider id (e.g. ``anthropic/claude-...``) is not
+    the alias this app routes with. When nothing is reported the label is
+    None: the bubble then shows no model name, which is more truthful than
+    naming the ask.
+
+    Note: the LiteLLM ``x-litellm-model-group`` response header is NOT read
+    here. The OpenAI SDK's ``AsyncStream`` does not surface response headers
+    to the call site (the runner consumes chunks, not the httpx Response),
+    and the client wrapper (app/llm_client.py) does not retain them either —
+    so a header branch would be unreachable. The chunk ``model`` field is the
+    one reportable source available to the runner.
     """
     reported: str | None = None
     try:
-        header_value = None
-        if headers is not None:
-            try:
-                header_value = headers.get("x-litellm-model-group")
-            except AttributeError:
-                pass
-        if isinstance(header_value, str) and header_value.strip():
-            reported = header_value.strip()
-        elif chunk is not None:
+        if chunk is not None:
             chunk_model = getattr(chunk, "model", None)
             if isinstance(chunk_model, str) and chunk_model.strip():
                 reported = chunk_model.strip()
@@ -91,9 +90,13 @@ def _reported_model(
     # app/llm_client.py) IS the gateway-reported answerer: trust its
     # last_model even when the streamed chunks report nothing. Duck-typed by
     # attribute so tests can script the rung without a real OpenAI client.
+    # The alias guard still applies: a fallback that merely re-states the
+    # requested name is no information (F6).
     if getattr(client, "last_served_by", None) == "fallback":
         last_model = getattr(client, "last_model", None)
         if isinstance(last_model, str) and last_model.strip():
+            if last_model.strip() == requested:
+                return None
             return last_model.strip()
     if not reported or reported == requested:
         return None
@@ -576,7 +579,7 @@ async def stream_assistant_turn(
                     # Stamp the reported model group (None when the response
                     # reports nothing) so the stop event — and everything the
                     # chat layer persists from it — names the answerer.
-                    stop_event["model"] = _reported_model(client, _last_chunk, None, model)
+                    stop_event["model"] = _reported_model(client, _last_chunk, model)
 
                     if usage_snapshot is not None:
                         try:
