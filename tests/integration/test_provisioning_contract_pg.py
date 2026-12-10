@@ -2999,3 +2999,24 @@ async def test_active_seat_in_an_entitled_org_gets_that_workspace(pg, ops_center
     assert made["workspace_id"] == str(wid)
     assert made["already_existed"] is True
     assert await _seat_count(pg, subject) == 1
+
+
+async def test_ops_center_unavailable_is_503_and_creates_no_workspace(pg, ops_center):
+    ops_center.value = EntitlementResult("unavailable")
+    subject = f"down-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 503
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
+
+
+async def test_not_entitled_under_the_legacy_switch_is_403(pg, ops_center, monkeypatch):
+    monkeypatch.delenv("PROVISIONING_ENABLED", raising=False)
+    monkeypatch.setenv("AO_ENTITLED_PROVISIONING", "true")
+    subject = f"legacy-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
