@@ -793,7 +793,13 @@ async def send_chat_message(
             "user_message_id": user_message_id,
             "assistant_message_id": assistant_message_id,
             "persona": persona_slug,
-            "model": selected_model,
+            # AO-CHAT-MODEL-LABEL-1: never stream the requested alias as if it
+            # were the answering model. The label is the model group the
+            # GATEWAY reports, and it is only known after the call — the
+            # runner's stop frame carries it. The bubble then renders no model
+            # name until the answerer is known, and no name at all when the
+            # response reports none.
+            "model": None,
         })
 
         # Buffers to persist on completion. The X-Accel-Buffering header
@@ -908,7 +914,13 @@ async def send_chat_message(
                             "duration_ms": (
                                 stop_payload.get("duration_ms") if stop_payload else None
                             ),
-                            "model": selected_model,
+                            # AO-CHAT-MODEL-LABEL-1: persist the model group the
+                            # gateway REPORTED for this answer (from the stop
+                            # frame the runner yields after the call), not the
+                            # alias the app asked for. None when the response
+                            # reports none — the history row then carries no
+                            # model name, which is what the bubble shows.
+                            "model": stop_payload.get("model") if stop_payload else None,
                             "backend": DEFAULT_BACKEND,
                         },
                     )
