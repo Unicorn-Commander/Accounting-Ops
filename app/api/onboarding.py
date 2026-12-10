@@ -61,6 +61,33 @@ class EntitledProvisioningResult:
     detail: str | None = None
 
 
+NOT_ENTITLED_DETAIL = (
+    "Accounting-Ops is not included in your plan. No workspace was created."
+)
+
+
+def _may_self_serve_first_workspace(state: str, auth: AuthContext) -> bool:
+    """True when the self-service first-workspace mint may run (fail closed).
+
+    "existing" always passes (the caller already has a workspace; the duplicate
+    guard hands it back and mints nothing). "disabled" passes only for a real
+    self-host install, told apart from a hosted deployment by two facts:
+    the caller's token was issued by the local login (``iss == "ao-local"``), or
+    neither entitlement switch (``PROVISIONING_ENABLED``,
+    ``AO_ENTITLED_PROVISIONING``) is on, so Ops-Center is not in the loop at all.
+    A hosted deployment (a switch on) answering "disabled" for a non-local
+    caller (no bearer, no auto-provision right) is refused. Every other state,
+    including "not_entitled" and anything unknown, is refused.
+    """
+    if state == "existing":
+        return True
+    if state != "disabled":
+        return False
+    if auth.claims.get("iss") == "ao-local":
+        return True
+    return not (entitled_provisioning_enabled() or provisioning_enabled())
+
+
 _VALID_TIERS = {"shared", "premium", "enterprise"}
 
 
@@ -426,6 +453,15 @@ async def provision_first_workspace(
             "status": "active",
             "already_existed": False,
         }
+    # AO-FREE-ADMIT-1: only an entitled caller (above), a caller who already has
+    # a workspace ("existing", handled by the duplicate guard below), or a real
+    # self-host install may reach the self-service mint. "not_entitled" and any
+    # state this code does not know FAIL CLOSED: no user row, no schema, nothing.
+    if not _may_self_serve_first_workspace(entitled.state, auth):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=NOT_ENTITLED_DETAIL,
+        )
 
     user_id = await _ensure_user_account(
         auth.uc_uid, autoprovision=auth.may_autoprovision
