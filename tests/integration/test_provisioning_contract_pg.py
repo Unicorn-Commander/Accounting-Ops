@@ -2854,16 +2854,16 @@ async def _rows_for(pg, subject):
 
 
 async def _drop_minted(pg):
+    # Shared-schema model: every workspace lives in the one `books` schema, so
+    # never drop a schema here; register the ids and let the fixture purge rows.
     rows = (
         await pg.sql(
-            "SELECT id, postgres_schema FROM public.workspace WHERE display_name = :n",
+            "SELECT id FROM public.workspace WHERE display_name = :n",
             n=_FIRST_WORKSPACE,
         )
     ).all()
-    for wid, schema in rows:
+    for (wid,) in rows:
         pg.workspaces.append(wid)
-        if schema:
-            await pg.sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
 @pytest.fixture
@@ -2888,11 +2888,11 @@ async def test_not_entitled_caller_gets_403_and_nothing_is_created(pg, ops_cente
     assert (seats, named) == (0, 0)
 
 
-async def test_not_entitled_refusal_creates_no_tenant_schema(pg, ops_center):
-    before = (await pg.sql("SELECT count(*) FROM information_schema.schemata")).scalar_one()
+async def test_not_entitled_refusal_creates_no_workspace_row(pg, ops_center):
+    before = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
     with pytest.raises(HTTPException):
         await _provision_first(f"free-{uuid4()}@example.com")
-    after = (await pg.sql("SELECT count(*) FROM information_schema.schemata")).scalar_one()
+    after = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
     assert after == before
 
 
@@ -2932,18 +2932,11 @@ async def test_entitled_caller_still_gets_the_org_workspace(pg, ops_center):
         "entitled", org_id=str(wid), org_name="Fictional Org", org_role="owner"
     )
     subject = f"paid-{uuid4()}@example.com"
-    try:
-        made = await _provision_first(subject)
-        assert made["workspace_id"] == str(wid)
-        assert made["status"] == "active"
-        _users, seats, _named = await _rows_for(pg, subject)
-        assert seats == 1
-    finally:
-        schema = (
-            await pg.sql("SELECT postgres_schema FROM public.workspace WHERE id = :w", w=wid)
-        ).scalar_one_or_none()
-        if schema:
-            await pg.sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    made = await _provision_first(subject)
+    assert made["workspace_id"] == str(wid)
+    assert made["status"] == "active"
+    _users, seats, _named = await _rows_for(pg, subject)
+    assert seats == 1
 
 
 @pytest.mark.parametrize("claims", [{"iss": "ao-local"}, {"iss": "https://identity.example.com"}])
