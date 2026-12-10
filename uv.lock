@@ -64,10 +64,12 @@ dependencies = [
 dev = [
     { name = "aiosqlite" },
     { name = "openai" },
-    { name = "pixeltable-pgserver" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+]
+pgtest = [
+    { name = "pixeltable-pgserver" },
 ]
 ratelimit = [
     { name = "redis" },
@@ -99,7 +101,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-fastapi", specifier = ">=0.48b0" },
     { name = "opentelemetry-sdk", specifier = ">=1.27.0" },
     { name = "pillow", specifier = ">=13.0.0,<14" },
-    { name = "pixeltable-pgserver", marker = "extra == 'dev'", specifier = ">=0.6.0" },
+    { name = "pixeltable-pgserver", marker = "extra == 'pgtest'", specifier = ">=0.6.0" },
     { name = "psycopg2-binary", specifier = ">=2.9.9" },
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.0" },
@@ -117,7 +119,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.6" },
     { name = "weasyprint", specifier = ">=68.1,<69" },
 ]
-provides-extras = ["dev", "ratelimit", "tax-agents"]
+provides-extras = ["dev", "ratelimit", "pgtest", "tax-agents"]
 
 [[package]]
 name = "aiologic"

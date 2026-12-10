@@ -73,13 +73,6 @@ dev = [
   # installed. It lives in the tax-agents extra in production, but the dev
   # extra is what the test matrix installs, so it must be here too.
   "openai>=1.40.0",
-  # AO-CHAT-MODEL-LABEL-1 (F9): the chat endpoint tests
-  # (tests/smoke/test_chat_endpoint_label.py) stand up a scratch Postgres with
-  # the initdb/pg_ctl bundled INSIDE this wheel (PostgreSQL 18), on a machine
-  # with no system Postgres. CI's unit job installs `pip install -e ".[dev]"`
-  # and builds no venv of its own, so the package must be a declared dev dep
-  # for the fixture to find the binaries through the installed package.
-  "pixeltable-pgserver>=0.6.0",
   # PINNED EXACTLY, and a linter is the one dependency where this is not
   # optional: its verdict IS the gate, so an open range means CI's answer
   # depends on when pip last resolved it. Left open, this tree linted clean on
@@ -97,6 +90,17 @@ dev = [
 ratelimit = [
   # Same cap as the main dependency — see the falkordb/redis note above.
   "redis>=5.0.0,<8.1",
+]
+# AO-CHAT-MODEL-LABEL-1 (F10): scratch Postgres for the chat endpoint tests
+# (tests/smoke/test_chat_endpoint_label.py), which stand up a database with the
+# initdb/pg_ctl bundled INSIDE this wheel (PostgreSQL 18) on a machine with no
+# system Postgres. CI's unit job installs this extra (`.[dev,pgtest]`). It is
+# NOT in the dev extra because the integration job runs in docker:27-cli
+# (Alpine/musl): pixeltable-pgserver ships no musllinux wheel and its newer
+# versions require Python >= 3.13, so `pip install -e ".[dev]"` there died on
+# "from versions: none" (CI run task 62781).
+pgtest = [
+  "pixeltable-pgserver>=0.6.0",
 ]
 # Tax-agent specialist runner dependencies.
 # Not in main deps — only needed for agents/tax_specialists/*/run_specialist.py.
