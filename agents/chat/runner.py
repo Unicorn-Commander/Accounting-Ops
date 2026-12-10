@@ -53,6 +53,49 @@ _log = logging.getLogger("acctops.chat.runner")
 DEFAULT_MODEL = os.environ.get(
     "CHAT_DEFAULT_MODEL", "anthropic/claude-sonnet-4.5"
 )
+
+
+def _reported_model(
+    client: Any, chunk: Any, headers: Any = None, requested: str | None = None
+) -> str | None:
+    """The model group the gateway REPORTS for this answer, or None.
+
+    AO-CHAT-MODEL-LABEL-1: the label shown to the user must be the model that
+    ANSWERED, not the alias the app asked for. LiteLLM stamps the model group
+    on the response: the ``x-litellm-model-group`` header, or the ``model``
+    field on each stream chunk (and the final chunk for streams). Only values
+    that differ from the requested alias are trusted — a gateway echoing the
+    requested name back is no information, and an OpenRouter response's
+    provider id (e.g. ``anthropic/claude-...``) is not the alias this app
+    routes with. When nothing is reported the label is None: the bubble then
+    shows no model name, which is more truthful than naming the ask.
+    """
+    reported: str | None = None
+    try:
+        header_value = None
+        if headers is not None:
+            try:
+                header_value = headers.get("x-litellm-model-group")
+            except AttributeError:
+                pass
+        if isinstance(header_value, str) and header_value.strip():
+            reported = header_value.strip()
+        elif chunk is not None:
+            chunk_model = getattr(chunk, "model", None)
+            if isinstance(chunk_model, str) and chunk_model.strip():
+                reported = chunk_model.strip()
+    except Exception:  # noqa: BLE001 - a label must never break a turn
+        reported = None
+    if not reported or reported == requested:
+        return None
+    try:
+        from app.llm_client import FailoverClient
+
+        if isinstance(client, FailoverClient) and getattr(client, "last_served_by", "primary") == "fallback":
+            return client.last_model or reported
+    except Exception:  # noqa: BLE001 - failover stamping is best-effort
+        pass
+    return reported
 DEFAULT_BACKEND = os.environ.get("CHAT_DEFAULT_BACKEND", "openrouter")
 DEFAULT_OPENROUTER_URL = os.environ.get(
     "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
@@ -336,10 +379,13 @@ async def stream_assistant_turn(
 
     # Open MCP client + LLM client concurrently.
     headers = {"Authorization": f"Bearer {user_bearer_token}"}
+    # AO-CHAT-MODEL-LABEL-1: the stop event's ``model`` is filled in AFTER the
+    # gateway answers, from the response it reports. None until then — the
+    # requested alias is never streamed or saved as if it were the answerer.
     stop_event: dict[str, Any] = {
         "type": "stop",
         "stop_reason": "end_turn",
-        "model": model,
+        "model": None,
         "backend": backend,
     }
 
@@ -466,11 +512,18 @@ async def stream_assistant_turn(
                         stop_event["model"] = client.last_model
                         stop_event["backend"] = f"{backend}+failover"
 
+                    # AO-CHAT-MODEL-LABEL-1: the label is the model group the
+                    # GATEWAY REPORTS (x-litellm-model-group header, else the
+                    # model field on the chunks). Read after the call; for
+                    # streams, from the response headers + the last chunk.
+                    _last_chunk: Any = None
+
                     async for chunk in stream:
                         if cancel_check is not None and cancel_check():
                             state.cancelled = True
                             stop_event["stop_reason"] = "cancelled"
                             break
+                        _last_chunk = chunk
                         if not chunk.choices:
                             # OpenRouter sometimes emits usage-only frames at end.
                             usage = getattr(chunk, "usage", None)
@@ -513,6 +566,11 @@ async def stream_assistant_turn(
 
                     if state.cancelled:
                         break
+
+                    # Stamp the reported model group (None when the response
+                    # reports nothing) so the stop event — and everything the
+                    # chat layer persists from it — names the answerer.
+                    stop_event["model"] = _reported_model(client, _last_chunk, None, model)
 
                     if usage_snapshot is not None:
                         try:
