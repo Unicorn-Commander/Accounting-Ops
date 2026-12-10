@@ -71,17 +71,53 @@ REPORTED_GROUP = "uc/chat-local-p40-131k"
 
 
 def _venv_pg_bin() -> pathlib.Path:
+    """Locate the bundled initdb/pg_ctl (F9).
+
+    The Postgres binaries ship INSIDE the pixeltable-pgserver wheel (dev
+    extra), so the primary lookup goes through the INSTALLED package via
+    ``importlib.util.find_spec`` — that works in a plain
+    ``pip install -e ".[dev]"`` environment (what CI's unit job builds) with
+    no .venv in the checkout and no helper env var. ``$_CHAT_TEST_VENV``
+    remains as an explicit override (a venv ROOT, searched under
+    lib/python*/site-packages) for local workflows that install the bundle
+    into a separate virtualenv.
+    """
+    import importlib.util
+
+    def _pick(root: pathlib.Path) -> pathlib.Path | None:
+        for name in ("pginstall18", "pginstall16", "pginstall"):
+            cand = root / name / "bin"
+            if (cand / "initdb").is_file() and (cand / "pg_ctl").is_file():
+                return cand
+        return None
+
+    def _from_venv_root(base: pathlib.Path) -> pathlib.Path | None:
+        for pkg in ("pixeltable_pgserver", "pgserver"):
+            for site_pkg in sorted(base.glob(f"lib/python*/site-packages/{pkg}")):
+                found = _pick(site_pkg)
+                if found is not None:
+                    return found
+        return None
+
+    # Explicit override wins (venv root), then the installed package.
     venv = os.environ.get("_CHAT_TEST_VENV")
     if venv:
-        base = pathlib.Path(venv)
-    else:  # CI: venv lives in the checkout (uv venv .venv)
-        base = pathlib.Path(__file__).resolve().parents[2] / ".venv"
-    for name in ("pginstall18", "pginstall16", "pginstall"):
-        for pkg in ("pixeltable_pgserver", "pgserver"):
-            cand = base / "lib" / "python3.12" / "site-packages" / pkg / name / "bin"
-            if cand.is_dir():
-                return cand
-    raise AssertionError("no bundled pgserver bin found under the test venv")
+        found = _from_venv_root(pathlib.Path(venv))
+        if found is not None:
+            return found
+    for pkg in ("pixeltable_pgserver", "pgserver"):
+        spec = importlib.util.find_spec(pkg)
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        for loc in spec.submodule_search_locations:
+            found = _pick(pathlib.Path(loc))
+            if found is not None:
+                return found
+    raise AssertionError(
+        "no bundled pgserver bin found: install the dev extra "
+        "(pixeltable-pgserver, which bundles PostgreSQL 18) or point "
+        "_CHAT_TEST_VENV at a venv root that has it"
+    )
 
 
 def _free_loopback_port() -> int:
