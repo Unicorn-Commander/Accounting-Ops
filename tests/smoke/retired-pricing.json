@@ -1,0 +1,40 @@
+{
+  "patterns": [
+    {
+      "pattern": "\\$49(\\.00)?\\s*(/\\s*mo|/\\s*month|per month)",
+      "why": "retired Solo price"
+    },
+    {
+      "pattern": "\\$149\\b",
+      "why": "retired team price"
+    },
+    {
+      "pattern": "\\$1,?500\\b",
+      "why": "retired large-team price"
+    },
+    {
+      "pattern": "\\$25\\s*(/|per)\\s*(seat|user)",
+      "why": "retired per-seat line"
+    },
+    {
+      "pattern": "\\bSolo\\s+(plan|tier)\\b",
+      "why": "retired plan name"
+    },
+    {
+      "pattern": "Unicorn Commander Solo",
+      "why": "retired plan name"
+    },
+    {
+      "pattern": "\\(Solo or Squad\\)",
+      "why": "retired plan pair"
+    },
+    {
+      "pattern": "Professional\\s*\\(\\$",
+      "why": "retired tier with a price"
+    },
+    {
+      "pattern": "Starter\\s*\\(\\$",
+      "why": "retired tier with a price"
+    }
+  ]
+}
