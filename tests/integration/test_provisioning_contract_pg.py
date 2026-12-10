@@ -2806,3 +2806,217 @@ async def test_reciprocal_elevated_accepts_do_not_deadlock(pg, monkeypatch):
         "both reciprocal accepts must have finished accepted, "
         f"got {accepted} of 2"
     )
+
+
+# --- AO-FREE-ADMIT-1: a caller whose plan lacks Accounting-Ops gets no workspace ---
+
+_FIRST_WORKSPACE = "Fictional Free Books"
+
+
+def _first_workspace_request():
+    return SimpleNamespace(headers={"authorization": "Bearer fixture"})
+
+
+async def _provision_first(subject, *, claims=None):
+    ctx = auth.AuthContext(
+        subject,
+        None,
+        (),
+        claims or {"iss": "https://identity.example.com"},
+        may_autoprovision=True,
+    )
+    return await onboarding.provision_first_workspace(
+        onboarding.ProvisionFirstWorkspaceRequest(display_name=_FIRST_WORKSPACE),
+        _first_workspace_request(),
+        ctx,
+    )
+
+
+async def _rows_for(pg, subject):
+    """(user rows, membership rows, workspace rows named like the request, tenant schemas)."""
+    users = (
+        await pg.sql("SELECT count(*) FROM public.user_account WHERE uc_uid = :s", s=subject)
+    ).scalar_one()
+    seats = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace_membership m "
+            "JOIN public.user_account u ON u.id = m.user_id WHERE u.uc_uid = :s",
+            s=subject,
+        )
+    ).scalar_one()
+    named = (
+        await pg.sql(
+            "SELECT count(*) FROM public.workspace WHERE display_name = :n",
+            n=_FIRST_WORKSPACE,
+        )
+    ).scalar_one()
+    return users, seats, named
+
+
+async def _drop_minted(pg):
+    # Shared-schema model: every workspace lives in the one `books` schema, so
+    # never drop a schema here; register the ids and let the fixture purge rows.
+    rows = (
+        await pg.sql(
+            "SELECT id FROM public.workspace WHERE display_name = :n",
+            n=_FIRST_WORKSPACE,
+        )
+    ).all()
+    for (wid,) in rows:
+        pg.workspaces.append(wid)
+
+
+@pytest.fixture
+def ops_center(pg, monkeypatch):
+    """Ops-Center's answer for the caller, set per test; no network."""
+    answer = SimpleNamespace(value=EntitlementResult("not_entitled"))
+    client = SimpleNamespace(fetch=AsyncMock(side_effect=lambda _bearer: answer.value))
+    monkeypatch.setattr(provisioning, "OpsCenterEntitlementsClient", lambda: client)
+    monkeypatch.setattr(onboarding, "OpsCenterEntitlementsClient", lambda: client)
+    return answer
+
+
+async def test_not_entitled_caller_gets_403_and_nothing_is_created(pg, ops_center):
+    subject = f"free-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    assert refused.value.detail == (
+        "Accounting-Ops is not included in your plan. No workspace was created."
+    )
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
+
+
+async def test_not_entitled_refusal_creates_no_workspace_row(pg, ops_center):
+    before = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
+    with pytest.raises(HTTPException):
+        await _provision_first(f"free-{uuid4()}@example.com")
+    after = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
+    assert after == before
+
+
+async def test_unknown_state_fails_closed(pg, monkeypatch):
+    async def odd(*_args, **_kwargs):
+        return onboarding.EntitledProvisioningResult("something-new")
+
+    monkeypatch.setattr(onboarding, "ensure_entitled_workspace", odd)
+    subject = f"odd-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
+
+
+async def test_disabled_on_a_hosted_deployment_fails_closed(pg, ops_center):
+    # A switch is on (the pg fixture sets PROVISIONING_ENABLED) and the caller is not
+    # a local login with a bearer to ask with: "disabled" must not mint.
+    subject = f"nobearer-{uuid4()}@example.com"
+    ctx = auth.AuthContext(subject, None, (), {"iss": "https://identity.example.com"})
+    with pytest.raises(HTTPException) as refused:
+        await onboarding.provision_first_workspace(
+            onboarding.ProvisionFirstWorkspaceRequest(display_name=_FIRST_WORKSPACE),
+            SimpleNamespace(headers={}),
+            ctx,
+        )
+    assert refused.value.status_code == 403
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
+
+
+async def test_entitled_caller_still_gets_the_org_workspace(pg, ops_center):
+    wid = uuid4()
+    pg.workspaces.append(wid)
+    ops_center.value = EntitlementResult(
+        "entitled", org_id=str(wid), org_name="Fictional Org", org_role="owner"
+    )
+    subject = f"paid-{uuid4()}@example.com"
+    made = await _provision_first(subject)
+    assert made["workspace_id"] == str(wid)
+    assert made["status"] == "active"
+    _users, seats, _named = await _rows_for(pg, subject)
+    assert seats == 1
+
+
+@pytest.mark.parametrize("claims", [{"iss": "ao-local"}, {"iss": "https://identity.example.com"}])
+async def test_self_host_keeps_the_self_service_workspace(pg, monkeypatch, claims):
+    # ao-local login with a switch on, or any login with both switches off.
+    if claims["iss"] != "ao-local":
+        monkeypatch.delenv("PROVISIONING_ENABLED", raising=False)
+        monkeypatch.delenv("AO_ENTITLED_PROVISIONING", raising=False)
+    subject = f"selfhost-{uuid4()}@example.com"
+    try:
+        made = await _provision_first(subject, claims=claims)
+        assert made["already_existed"] is False
+        assert made["status"] == "active"
+        _users, seats, named = await _rows_for(pg, subject)
+        assert (seats, named) == (1, 1)
+    finally:
+        await _drop_minted(pg)
+
+
+# --- AO-FREE-ADMIT-1 r3: a hosted caller never reaches the self-service mint ---
+
+
+async def _entitled_org_seat(pg, ops_center, seat_status):
+    """An entitled org workspace, with the caller holding a seat in ``seat_status``."""
+    body = await pg.create()
+    wid = pg.workspaces[-1]
+    uid, subject = await pg.person()
+    await pg.seat(wid, uid, status=seat_status, role="owner")
+    ops_center.value = EntitlementResult(
+        "entitled", org_id=body["org_id"], org_name="Fictional Org", org_role="owner"
+    )
+    return wid, subject
+
+
+async def _seat_count(pg, subject):
+    return (await _rows_for(pg, subject))[1]
+
+
+async def test_suspended_seat_in_an_entitled_org_gets_403_and_no_workspace(pg, ops_center):
+    wid, subject = await _entitled_org_seat(pg, ops_center, "suspended")
+    before_ws = (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one()
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    assert (await pg.sql("SELECT count(*) FROM public.workspace")).scalar_one() == before_ws
+    assert await _seat_count(pg, subject) == 1  # only the seeded, still suspended seat
+    status = (
+        await pg.sql(
+            "SELECT m.status FROM public.workspace_membership m "
+            "JOIN public.user_account u ON u.id = m.user_id WHERE u.uc_uid = :s",
+            s=subject,
+        )
+    ).scalar_one()
+    assert status == "suspended"
+
+
+async def test_active_seat_in_an_entitled_org_gets_that_workspace(pg, ops_center):
+    wid, subject = await _entitled_org_seat(pg, ops_center, "active")
+    made = await _provision_first(subject)
+    assert made["workspace_id"] == str(wid)
+    assert made["already_existed"] is True
+    assert await _seat_count(pg, subject) == 1
+
+
+async def test_ops_center_unavailable_is_503_and_creates_no_workspace(pg, ops_center):
+    ops_center.value = EntitlementResult("unavailable")
+    subject = f"down-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 503
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
+
+
+async def test_not_entitled_under_the_legacy_switch_is_403(pg, ops_center, monkeypatch):
+    monkeypatch.delenv("PROVISIONING_ENABLED", raising=False)
+    monkeypatch.setenv("AO_ENTITLED_PROVISIONING", "true")
+    subject = f"legacy-{uuid4()}@example.com"
+    with pytest.raises(HTTPException) as refused:
+        await _provision_first(subject)
+    assert refused.value.status_code == 403
+    _users, seats, named = await _rows_for(pg, subject)
+    assert (seats, named) == (0, 0)
