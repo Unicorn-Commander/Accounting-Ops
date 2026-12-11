@@ -124,6 +124,27 @@ def _venv_pg_bin() -> pathlib.Path:
     )
 
 
+def _chown_tree(root: pathlib.Path, uid: int, gid: int) -> None:
+    """chown ``root`` and everything under it (F13).
+
+    ``shutil.chown`` has NO ``recursive`` argument (neither does ``os.chown``),
+    so the F12 call ``shutil.chown(scratch, uid, gid, recursive=True)`` raised
+    ``TypeError: chown() got an unexpected keyword argument 'recursive'`` and
+    every endpoint test ERRORed at setup in CI (run on 4888037b, task 62927).
+    Walk the tree explicitly: chown the root, then every directory and file
+    below it. Symlinks are never followed (``follow_symlinks=False``), so a
+    link anywhere in the tree cannot redirect the chown outside the scratch
+    dir; the tree itself is this run's private scratch dir under a short temp
+    base.
+    """
+    os.chown(root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in (*dirnames, *filenames):
+            os.chown(
+                os.path.join(dirpath, name), uid, gid, follow_symlinks=False
+            )
+
+
 def _unprivileged_run_user() -> tuple[int, int] | None:
     """(uid, gid) the bundled Postgres binaries must run as, or None (F12).
 
@@ -333,7 +354,7 @@ def chat_endpoint_env():
     run_as = _unprivileged_run_user()
     run_kwargs: dict[str, Any] = {}
     if run_as is not None:
-        shutil.chown(scratch, run_as[0], run_as[1], recursive=True)
+        _chown_tree(scratch, run_as[0], run_as[1])
         run_kwargs = {"user": run_as[0], "group": run_as[1]}
 
     def _provision() -> None:
