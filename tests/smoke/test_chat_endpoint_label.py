@@ -27,7 +27,10 @@ The scratch Postgres tree MUST live under a short base path (the postmaster
 FATALs without at least one unix socket, and Postgres caps the socket path at
 107 bytes; $TMPDIR here is a long run dir that busts the cap) — see
 _short_scratch_root(). Clients reach it over a random 127.0.0.1 loopback port;
-the socket only exists to satisfy the postmaster.
+the socket only exists to satisfy the postmaster. When the test itself runs
+as root (CI's unit job), initdb/pg_ctl/postmaster run as ``nobody`` and the
+scratch tree is chowned to it — see _unprivileged_run_user (F12); non-root
+runs are unchanged.
 """
 from __future__ import annotations
 
@@ -119,6 +122,38 @@ def _venv_pg_bin() -> pathlib.Path:
         '(pip install -e ".[dev,pgtest]", pixeltable-pgserver bundles '
         "PostgreSQL 18) or point _CHAT_TEST_VENV at a venv root that has it"
     )
+
+
+def _unprivileged_run_user() -> tuple[int, int] | None:
+    """(uid, gid) the bundled Postgres binaries must run as, or None (F12).
+
+    ``initdb`` REFUSES to run as root ("initdb: error: cannot be run as
+    root"), and CI's unit job runs as root, so when ``os.geteuid() == 0`` the
+    whole scratch server (initdb, ``pg_ctl start``, ``pg_ctl stop`` and the
+    postmaster they spawn) runs as ``nobody``, with the scratch tree chowned
+    to it.
+
+    This mirrors the mechanism the installed pixeltable-pgserver package
+    itself uses for root — ``postgres_server.py:77-82`` switches to its own
+    ``pgserver`` system user, ``postgres_server.py:164`` chowns the pgdata
+    dir, and initdb/pg_ctl receive ``user=`` through
+    ``pgexec.py:41-43`` (subprocess.run) — but the package's own API cannot
+    stand in for this fixture: ``PostgresServer.ensure_postgres_running``
+    hard-codes ``-h ""`` (postgres_server.py:254), a unix-socket-ONLY server,
+    while the app engine (asyncpg) and the tenant migrations (psycopg2) must
+    reach the scratch server over loopback TCP (see the fixture docstring).
+    So the test reproduces the same mechanism here, using ``nobody`` (present
+    in every CI image; no ``useradd`` needed).
+
+    Non-root runs (laptops, dev hosts) get None and behave exactly as before:
+    every binary runs as the invoking user, the scratch tree stays theirs.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        import pwd
+
+        pw = pwd.getpwnam("nobody")
+        return (pw.pw_uid, pw.pw_gid)
+    return None
 
 
 def _free_loopback_port() -> int:
@@ -262,6 +297,12 @@ def chat_endpoint_env():
     scratch tree was created in this run (process teardown removes them). Runs
     on a dedicated event loop (``asyncio.run``) so it never shares a loop with
     pytest-asyncio's session loop or TestClient's anyio portal.
+
+    When this process runs as root (CI's unit job, catthehacker/ubuntu:act),
+    initdb/pg_ctl — and therefore the postmaster they spawn — run as
+    ``nobody`` with the scratch tree chowned to it (F12); the postmaster
+    listens only on 127.0.0.1 (TCP) and a socket dir owned by ``nobody``.
+    Non-root runs behave exactly as before.
     """
     import app.db as db
 
@@ -284,6 +325,17 @@ def chat_endpoint_env():
     data.mkdir(parents=True)
     sockdir.mkdir(parents=True)
 
+    # F12: initdb refuses to run as root (CI's unit job runs as root), so the
+    # binaries run as an unprivileged user; give that user the scratch tree
+    # (data + socket dir + everything under it) so initdb, the postmaster and
+    # pg_ctl can write what they need. TCP stays on 127.0.0.1 (below) and the
+    # socket dir is owned by the run user, so nothing else can write either.
+    run_as = _unprivileged_run_user()
+    run_kwargs: dict[str, Any] = {}
+    if run_as is not None:
+        shutil.chown(scratch, run_as[0], run_as[1], recursive=True)
+        run_kwargs = {"user": run_as[0], "group": run_as[1]}
+
     def _provision() -> None:
         """Synchronous bootstrap: initdb + start + create role/db + migrations + seed.
 
@@ -292,7 +344,7 @@ def chat_endpoint_env():
         """
         subprocess.run(
             [str(pg_bin / "initdb"), "-D", str(data), "-U", "test", "--auth=trust"],
-            check=True, cwd=repo,
+            check=True, cwd=(repo if run_as is None else scratch), **run_kwargs,
         )
         # pg_ctl start WITHOUT -w: it daemonizes the postmaster and returns.
         # (With -w, the wait loop hangs in this environment even though the
@@ -306,6 +358,9 @@ def chat_endpoint_env():
         # listen_addresses=127.0.0.1 + a random loopback port: loopback TCP
         # (no unix socket — see the fixture docstring for why).
         start_log = scratch / "pg_ctl.start.log"
+        start_log.touch()
+        if run_as is not None:
+            shutil.chown(start_log, run_as[0], run_as[1])
         with open(start_log, "w") as _log:
             subprocess.run(
                 [
@@ -317,8 +372,8 @@ def chat_endpoint_env():
                     "-o", f"-p {port} -c listen_addresses='127.0.0.1' "
                           f"-c unix_socket_directories={sockdir}",
                 ],
-                cwd=repo,
-                stdout=_log, stderr=subprocess.STDOUT,
+                cwd=(repo if run_as is None else scratch),
+                stdout=_log, stderr=subprocess.STDOUT, **run_kwargs,
             )
 
         async def _wait_up() -> None:
@@ -473,10 +528,14 @@ def chat_endpoint_env():
         yield app_dsn
     finally:
         stop_log = scratch / "pg_ctl.stop.log"
+        stop_log.touch()
+        if run_as is not None:
+            shutil.chown(stop_log, run_as[0], run_as[1])
         with open(stop_log, "w") as _log:
             subprocess.run(
                 [str(pg_bin / "pg_ctl"), "stop", "-D", str(data), "-m", "immediate"],
-                cwd=repo, stdout=_log, stderr=subprocess.STDOUT, check=False,
+                cwd=(repo if run_as is None else scratch),
+                stdout=_log, stderr=subprocess.STDOUT, check=False, **run_kwargs,
             )
         _restore_original_globals()  # safety net; the per-test fixture already did
         shutil.rmtree(scratch, ignore_errors=True)
