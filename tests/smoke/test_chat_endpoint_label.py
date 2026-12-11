@@ -357,6 +357,24 @@ def chat_endpoint_env():
         _chown_tree(scratch, run_as[0], run_as[1])
         run_kwargs = {"user": run_as[0], "group": run_as[1]}
 
+    # F15: True from the moment initdb has produced a data dir until the
+    # postmaster is stopped, so ANY setup failure can still ask pg_ctl to stop
+    # a server that was (or may have been) started.
+    pg_touched = [False]
+
+    def _stop_scratch_postgres() -> None:
+        """``pg_ctl stop -m immediate`` with the same run_as identity as start."""
+        stop_log = scratch / "pg_ctl.stop.log"
+        stop_log.touch()
+        if run_as is not None:
+            shutil.chown(stop_log, run_as[0], run_as[1])
+        with open(stop_log, "w") as _log:
+            subprocess.run(
+                [str(pg_bin / "pg_ctl"), "stop", "-D", str(data), "-m", "immediate"],
+                cwd=(repo if run_as is None else scratch),
+                stdout=_log, stderr=subprocess.STDOUT, check=False, **run_kwargs,
+            )
+
     def _provision() -> None:
         """Synchronous bootstrap: initdb + start + create role/db + migrations + seed.
 
@@ -367,6 +385,7 @@ def chat_endpoint_env():
             [str(pg_bin / "initdb"), "-D", str(data), "-U", "test", "--auth=trust"],
             check=True, cwd=(repo if run_as is None else scratch), **run_kwargs,
         )
+        pg_touched[0] = True
         # pg_ctl start WITHOUT -w: it daemonizes the postmaster and returns.
         # (With -w, the wait loop hangs in this environment even though the
         # server comes up — so we do our own readiness poll below.)
@@ -537,7 +556,28 @@ def chat_endpoint_env():
     _ORIG_SESSIONLOCAL = db.SessionLocal
 
     app_dsn_holder: list = [None]
-    _provision()
+    try:
+        _provision()
+    except BaseException:
+        # F15: _provision() calls _apply_scratch_globals() BEFORE the alembic
+        # subprocesses, so ANY failure after that point (a failing migration,
+        # a lost readiness poll) would otherwise leave the scratch env +
+        # community edition + scratch engine set for the whole pytest session
+        # and a postmaster still running (that leak failed 10 later-file tests
+        # on e7706c98 after alembic died). _ORIG_* is captured above before
+        # _provision() ever ran, so restoring here is always safe. Clean up
+        # best-effort, then re-raise so this file's tests still ERROR loudly.
+        if pg_touched[0]:
+            try:
+                _stop_scratch_postgres()
+            except Exception:
+                pass
+        try:
+            _restore_original_globals()
+        except Exception:
+            pass
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
     # Provisioning is done: hand the process-wide globals straight back. The
     # scratch server stays up, but env + engine are only re-pointed at it for
     # the duration of each test in this file (_scratch_globals_per_test), so
@@ -548,16 +588,7 @@ def chat_endpoint_env():
     try:
         yield app_dsn
     finally:
-        stop_log = scratch / "pg_ctl.stop.log"
-        stop_log.touch()
-        if run_as is not None:
-            shutil.chown(stop_log, run_as[0], run_as[1])
-        with open(stop_log, "w") as _log:
-            subprocess.run(
-                [str(pg_bin / "pg_ctl"), "stop", "-D", str(data), "-m", "immediate"],
-                cwd=(repo if run_as is None else scratch),
-                stdout=_log, stderr=subprocess.STDOUT, check=False, **run_kwargs,
-            )
+        _stop_scratch_postgres()
         _restore_original_globals()  # safety net; the per-test fixture already did
         shutil.rmtree(scratch, ignore_errors=True)
 
