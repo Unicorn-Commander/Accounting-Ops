@@ -73,11 +73,12 @@ REPORTED_GROUP = "uc/chat-local-p40-131k"
 def _venv_pg_bin() -> pathlib.Path:
     """Locate the bundled initdb/pg_ctl (F9).
 
-    The Postgres binaries ship INSIDE the pixeltable-pgserver wheel (dev
+    The Postgres binaries ship INSIDE the pixeltable-pgserver wheel (pgtest
     extra), so the primary lookup goes through the INSTALLED package via
     ``importlib.util.find_spec`` — that works in a plain
-    ``pip install -e ".[dev]"`` environment (what CI's unit job builds) with
-    no .venv in the checkout and no helper env var. ``$_CHAT_TEST_VENV``
+    ``pip install -e ".[dev,pgtest]"`` environment (what CI's unit job
+    builds) with no .venv in the checkout and no helper env var.
+    ``$_CHAT_TEST_VENV``
     remains as an explicit override (a venv ROOT, searched under
     lib/python*/site-packages) for local workflows that install the bundle
     into a separate virtualenv.
@@ -114,9 +115,9 @@ def _venv_pg_bin() -> pathlib.Path:
             if found is not None:
                 return found
     raise AssertionError(
-        "no bundled pgserver bin found: install the dev extra "
-        "(pixeltable-pgserver, which bundles PostgreSQL 18) or point "
-        "_CHAT_TEST_VENV at a venv root that has it"
+        "no bundled pgserver bin found: install the pgtest extra "
+        '(pip install -e ".[dev,pgtest]", pixeltable-pgserver bundles '
+        "PostgreSQL 18) or point _CHAT_TEST_VENV at a venv root that has it"
     )
 
 
