@@ -362,6 +362,14 @@ def chat_endpoint_env():
     # a server that was (or may have been) started.
     pg_touched = [False]
 
+    def _tail(path: pathlib.Path, count: int) -> str:
+        """Last ``count`` lines of a log file, for failure messages (F16)."""
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError as exc:
+            return f"<unreadable: {exc}>"
+        return "\n".join(lines[-count:]) if lines else "<empty log>"
+
     def _stop_scratch_postgres() -> None:
         """``pg_ctl stop -m immediate`` with the same run_as identity as start."""
         stop_log = scratch / "pg_ctl.stop.log"
@@ -381,10 +389,24 @@ def chat_endpoint_env():
         Runs entirely on its own event loop (via asyncio.run in _wait and the
         async blocks below), so it never touches pytest-asyncio's session loop.
         """
-        subprocess.run(
-            [str(pg_bin / "initdb"), "-D", str(data), "-U", "test", "--auth=trust"],
-            check=True, cwd=(repo if run_as is None else scratch), **run_kwargs,
-        )
+        # F16: capture initdb's output and fail LOUDLY (log tail in the
+        # message) instead of a bare CalledProcessError.
+        initdb_log = scratch / "initdb.log"
+        initdb_log.touch()
+        if run_as is not None:
+            shutil.chown(initdb_log, run_as[0], run_as[1])
+        with open(initdb_log, "w") as _il:
+            rc = subprocess.run(
+                [str(pg_bin / "initdb"), "-D", str(data), "-U", "test",
+                 "--auth=trust"],
+                check=False, cwd=(repo if run_as is None else scratch),
+                stdout=_il, stderr=subprocess.STDOUT, **run_kwargs,
+            ).returncode
+        if rc != 0:
+            raise AssertionError(
+                f"initdb failed (exit {rc}); last 60 lines of initdb.log:\n"
+                f"{_tail(initdb_log, 60)}"
+            )
         pg_touched[0] = True
         # pg_ctl start WITHOUT -w: it daemonizes the postmaster and returns.
         # (With -w, the wait loop hangs in this environment even though the
@@ -402,7 +424,7 @@ def chat_endpoint_env():
         if run_as is not None:
             shutil.chown(start_log, run_as[0], run_as[1])
         with open(start_log, "w") as _log:
-            subprocess.run(
+            rc = subprocess.run(
                 [
                     str(pg_bin / "pg_ctl"), "start", "-D", str(data),
                     # The postmaster requires at least one unix socket (it
@@ -413,7 +435,12 @@ def chat_endpoint_env():
                           f"-c unix_socket_directories={sockdir}",
                 ],
                 cwd=(repo if run_as is None else scratch),
-                stdout=_log, stderr=subprocess.STDOUT, **run_kwargs,
+                stdout=_log, stderr=subprocess.STDOUT, check=False, **run_kwargs,
+            ).returncode
+        if rc != 0:
+            raise AssertionError(
+                f"pg_ctl start failed (exit {rc}); last 60 lines of "
+                f"pg_ctl.start.log:\n{_tail(start_log, 60)}"
             )
 
         async def _wait_up() -> None:
@@ -438,7 +465,8 @@ def chat_endpoint_env():
                     detail = f"; postmaster.pid = {pm.read_text().splitlines()[0]}"
                 raise AssertionError(
                     f"scratch postgres never became reachable on "
-                    f"{host}:{port}{detail}"
+                    f"{host}:{port}{detail}; last 60 lines of "
+                    f"pg_ctl.start.log:\n{_tail(start_log, 60)}"
                 )
 
         asyncio.run(_wait_up())
@@ -501,9 +529,12 @@ def chat_endpoint_env():
             ("alembic-public.ini", []),
             ("alembic-tenant.ini", ["-x", "tenant=books"]),
         ):
+            # F16: check=False + an AssertionError carrying the log tails, so
+            # a failed migration names its own cause on CI instead of dying
+            # as a bare CalledProcessError with the output buried in a file.
             mig_log = scratch / f"alembic.{ini_name}.upgrade.log"
             with open(mig_log, "w") as _ml:
-                subprocess.run(
+                rc = subprocess.run(
                     [
                         sys.executable, "-m", "alembic",
                         "-c", str(repo / ini_name),
@@ -511,9 +542,15 @@ def chat_endpoint_env():
                         "upgrade", "head",
                     ],
                     cwd=repo,
-                    check=True,
+                    check=False,
                     stdout=_ml,
                     stderr=subprocess.STDOUT,
+                ).returncode
+            if rc != 0:
+                raise AssertionError(
+                    f"alembic upgrade head with {ini_name} failed (exit {rc}); "
+                    f"last 60 lines of {mig_log.name}:\n{_tail(mig_log, 60)}\n"
+                    f"last 20 lines of pg_ctl.start.log:\n{_tail(start_log, 20)}"
                 )
 
         # Seed: entity + chat session (the endpoint authorizes against both).
