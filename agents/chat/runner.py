@@ -53,6 +53,54 @@ _log = logging.getLogger("acctops.chat.runner")
 DEFAULT_MODEL = os.environ.get(
     "CHAT_DEFAULT_MODEL", "anthropic/claude-sonnet-4.5"
 )
+
+
+def _reported_model(
+    client: Any, chunk: Any, requested: str | None = None
+) -> str | None:
+    """The model group the gateway REPORTS for this answer, or None.
+
+    AO-CHAT-MODEL-LABEL-1: the label shown to the user must be the model that
+    ANSWERED, not the alias the app asked for. The gateway stamps the model
+    group on the ``model`` field of each stream chunk (the final chunk for a
+    stream). Only values that differ from the requested alias are trusted — a
+    gateway echoing the requested name back is no information, and an
+    OpenRouter response's provider id (e.g. ``anthropic/claude-...``) is not
+    the alias this app routes with. When nothing is reported the label is
+    None: the bubble then shows no model name, which is more truthful than
+    naming the ask.
+
+    Note: the LiteLLM ``x-litellm-model-group`` response header is NOT read
+    here. The OpenAI SDK's ``AsyncStream`` does not surface response headers
+    to the call site (the runner consumes chunks, not the httpx Response),
+    and the client wrapper (app/llm_client.py) does not retain them either —
+    so a header branch would be unreachable. The chunk ``model`` field is the
+    one reportable source available to the runner.
+    """
+    reported: str | None = None
+    try:
+        if chunk is not None:
+            chunk_model = getattr(chunk, "model", None)
+            if isinstance(chunk_model, str) and chunk_model.strip():
+                reported = chunk_model.strip()
+    except Exception:  # noqa: BLE001 - a label must never break a turn
+        reported = None
+    # A client that says it served the last call from its fallback rung
+    # (last_served_by == "fallback", set by _FailoverClientBase._note in
+    # app/llm_client.py) IS the gateway-reported answerer: trust its
+    # last_model even when the streamed chunks report nothing. Duck-typed by
+    # attribute so tests can script the rung without a real OpenAI client.
+    # The alias guard still applies: a fallback that merely re-states the
+    # requested name is no information (F6).
+    if getattr(client, "last_served_by", None) == "fallback":
+        last_model = getattr(client, "last_model", None)
+        if isinstance(last_model, str) and last_model.strip():
+            if last_model.strip() == requested:
+                return None
+            return last_model.strip()
+    if not reported or reported == requested:
+        return None
+    return reported
 DEFAULT_BACKEND = os.environ.get("CHAT_DEFAULT_BACKEND", "openrouter")
 DEFAULT_OPENROUTER_URL = os.environ.get(
     "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
@@ -296,16 +344,20 @@ async def stream_assistant_turn(
         }
         return
 
-    # Late imports — only needed when chat is actually used.
+    # Late imports — only needed when chat is actually used. Imported at
+    # call time (not cached at module load) so tests can monkeypatch the
+    # mcp classes without touching this module's namespace.
     try:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        import mcp as _mcp_pkg
+        import mcp.client.streamable_http as _mcp_streamable
     except ImportError:
         yield {
             "type": "error",
             "message": "mcp[cli] SDK not installed in this container",
         }
         return
+    ClientSession = _mcp_pkg.ClientSession
+    streamablehttp_client = _mcp_streamable.streamablehttp_client
 
     state = _TurnState()
     state.messages.append({"role": "system", "content": system_prompt})
@@ -336,10 +388,13 @@ async def stream_assistant_turn(
 
     # Open MCP client + LLM client concurrently.
     headers = {"Authorization": f"Bearer {user_bearer_token}"}
+    # AO-CHAT-MODEL-LABEL-1: the stop event's ``model`` is filled in AFTER the
+    # gateway answers, from the response it reports. None until then — the
+    # requested alias is never streamed or saved as if it were the answerer.
     stop_event: dict[str, Any] = {
         "type": "stop",
         "stop_reason": "end_turn",
-        "model": model,
+        "model": None,
         "backend": backend,
     }
 
@@ -466,11 +521,18 @@ async def stream_assistant_turn(
                         stop_event["model"] = client.last_model
                         stop_event["backend"] = f"{backend}+failover"
 
+                    # AO-CHAT-MODEL-LABEL-1: the label is the model group the
+                    # GATEWAY REPORTS (x-litellm-model-group header, else the
+                    # model field on the chunks). Read after the call; for
+                    # streams, from the response headers + the last chunk.
+                    _last_chunk: Any = None
+
                     async for chunk in stream:
                         if cancel_check is not None and cancel_check():
                             state.cancelled = True
                             stop_event["stop_reason"] = "cancelled"
                             break
+                        _last_chunk = chunk
                         if not chunk.choices:
                             # OpenRouter sometimes emits usage-only frames at end.
                             usage = getattr(chunk, "usage", None)
@@ -513,6 +575,11 @@ async def stream_assistant_turn(
 
                     if state.cancelled:
                         break
+
+                    # Stamp the reported model group (None when the response
+                    # reports nothing) so the stop event — and everything the
+                    # chat layer persists from it — names the answerer.
+                    stop_event["model"] = _reported_model(client, _last_chunk, model)
 
                     if usage_snapshot is not None:
                         try:

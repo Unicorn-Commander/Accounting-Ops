@@ -202,13 +202,20 @@ export function useChatStream() {
             }
           } else if (evt.type === "stop") {
             stopEvent = evt;
+            // AO-CHAT-MODEL-LABEL-1: the label is the model group the gateway
+            // REPORTS, carried on the stop frame. Set it here (the session
+            // frame deliberately sends model:null) so the committed bubble —
+            // and anything derived from `final` — names the answerer, or null
+            // when the response reported none.
+            const reportedModel: string | null = evt.model ?? null;
             setInflight((prev) => {
               if (!prev || prev.kind !== "assistant") return prev;
               return {
                 ...prev,
                 streaming: false,
                 stopReason: evt.stop_reason,
-                cancelled: evt.stop_reason === "cancelled"
+                cancelled: evt.stop_reason === "cancelled",
+                model: reportedModel
               };
             });
             if (final && final.kind === "assistant") {
@@ -216,7 +223,8 @@ export function useChatStream() {
                 ...final,
                 streaming: false,
                 stopReason: evt.stop_reason,
-                cancelled: evt.stop_reason === "cancelled"
+                cancelled: evt.stop_reason === "cancelled",
+                model: reportedModel
               };
             }
           } else if (evt.type === "error") {
